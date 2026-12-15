@@ -1,14 +1,18 @@
 from contextlib import asynccontextmanager
+from datetime import datetime
 import hashlib
 import hmac
 import html
+import json
 import os
 import secrets
 from typing import Optional
 from urllib.parse import quote
+import urllib.request
+from zoneinfo import ZoneInfo
 
 import psycopg
-from fastapi import Cookie, FastAPI, Form
+from fastapi import BackgroundTasks, Cookie, FastAPI, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 DB_URL = os.getenv(
@@ -19,6 +23,8 @@ if DB_URL.startswith("postgres://"):
     DB_URL = DB_URL.replace("postgres://", "postgresql://", 1)
 
 SITE_NAME = "POTERP.IN"
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "")
+SENDER_EMAIL = os.getenv("SENDER_EMAIL", "harris15374@gmail.com")
 
 
 # --- 1. Database Tables Setup ---
@@ -74,7 +80,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title=SITE_NAME, lifespan=lifespan)
 
 
-# --- 2. Password Security & Session Helpers ---
+# --- 2. Password Security, Email & Session Helpers ---
 
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
@@ -108,6 +114,57 @@ def get_current_user(session_token: Optional[str]):
                 (session_token,)
             )
             return cur.fetchone()
+
+
+def send_login_confirmation_email(user_email: str, full_name: str, login_time_ist: str):
+    if not BREVO_API_KEY:
+        print("[Email skipped] BREVO_API_KEY is not configured.")
+        return
+
+    html_body = f"""
+    <div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#426358;padding:24px;">
+      <div style="max-width:480px;margin:0 auto;background:#fbf5e8;border-radius:16px;padding:28px;color:#243630;">
+        <span style="background:#426358;color:#fdc437;font-size:11px;font-weight:700;letter-spacing:0.08em;padding:4px 9px;border-radius:6px;">
+          {html.escape(SITE_NAME)}
+        </span>
+        <h2 style="margin:14px 0 8px;font-size:20px;">Login Confirmation</h2>
+        <p style="font-size:14px;line-height:1.5;">
+          Hi <strong>{html.escape(full_name)}</strong>, your account (<strong>{html.escape(user_email)}</strong>) just signed in to <strong>{html.escape(SITE_NAME)}</strong>.
+        </p>
+        <div style="background:#f4ecdc;border:1px solid #e3dac7;border-radius:10px;padding:12px 14px;margin:16px 0;font-size:13px;">
+          <strong>Time:</strong> {html.escape(login_time_ist)}<br/>
+          <strong>Portal:</strong> https://poterp.abrdns.com
+        </div>
+        <p style="font-size:12px;color:#5b6e67;margin-bottom:0;">
+          If this wasn't you, reset your password immediately at https://poterp.abrdns.com/reset-password.
+        </p>
+      </div>
+    </div>
+    """
+
+    payload = {
+        "sender": {"name": SITE_NAME, "email": SENDER_EMAIL},
+        "to": [{"email": user_email, "name": full_name}],
+        "subject": f"{SITE_NAME} — Login Confirmation",
+        "htmlContent": html_body,
+    }
+
+    req = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "accept": "application/json",
+            "content-type": "application/json",
+            "api-key": BREVO_API_KEY,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print(f"[Login email sent] to={user_email} status={resp.status}")
+    except Exception as exc:
+        print(f"[Login email failed] to={user_email} error={exc}")
 
 
 # --- 3. Workers CRUD Functions ---
@@ -606,24 +663,28 @@ def login_page(error: str = "", msg: str = ""):
 
 
 @app.post("/login")
-def login_submit(email: str = Form(...), password: str = Form(...)):
+def login_submit(background_tasks: BackgroundTasks, email: str = Form(...), password: str = Form(...)):
     clean_email = email.strip().lower()
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, password_hash FROM users WHERE email = %s;", (clean_email,))
+            cur.execute("SELECT id, full_name, password_hash FROM users WHERE email = %s;", (clean_email,))
             row = cur.fetchone()
 
-    if not row or not verify_password(password, row[1]):
+    if not row or not verify_password(password, row[2]):
         return RedirectResponse(url="/login?error=Invalid+email+or+password.", status_code=303)
 
+    user_id, full_name, _ = row
     token = secrets.token_urlsafe(32)
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("INSERT INTO user_sessions (token, user_id) VALUES (%s, %s);", (token, row[0]))
+            cur.execute("INSERT INTO user_sessions (token, user_id) VALUES (%s, %s);", (token, user_id))
             cur.execute(
                 "INSERT INTO auth_logs (user_email, action) VALUES (%s, %s);",
                 (clean_email, "LOGIN")
             )
+
+    login_time_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
+    background_tasks.add_task(send_login_confirmation_email, clean_email, full_name, login_time_ist)
 
     response = RedirectResponse(url="/dashboard", status_code=303)
     response.set_cookie(key="session_token", value=token, httponly=True, samesite="lax")
