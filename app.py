@@ -43,6 +43,14 @@ def setup_all_tables():
                 );
             """)
             cur.execute("""
+                CREATE TABLE IF NOT EXISTS auth_logs (
+                    id SERIAL PRIMARY KEY,
+                    user_email TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS workers (
                     worker_id VARCHAR(30) PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -314,6 +322,21 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
         .eye-btn:hover {{
             color: #243630;
         }}
+        .forgot-row {{
+            display: flex;
+            justify-content: flex-end;
+            margin-top: -8px;
+            margin-bottom: 12px;
+        }}
+        .forgot-row a {{
+            color: #fdc437;
+            font-size: 11.5px;
+            font-weight: 600;
+            text-decoration: none;
+        }}
+        .forgot-row a:hover {{
+            text-decoration: underline;
+        }}
         .submit-btn {{
             width: 100%;
             height: 36px;
@@ -535,7 +558,7 @@ EYE_ICON_SVG = """
 """
 
 
-# --- 5. Login, Signup & Logout Routes ---
+# --- 5. Login, Signup, Reset Password & Logout Routes ---
 
 @app.get("/")
 def home(session_token: Optional[str] = Cookie(default=None)):
@@ -569,6 +592,10 @@ def login_page(error: str = "", msg: str = ""):
             </button>
         </div>
 
+        <div class="forgot-row">
+            <a href="/reset-password">Reset Password?</a>
+        </div>
+
         <button type="submit" class="submit-btn">Log In</button>
     </form>
     <div class="auth-footer">
@@ -593,10 +620,119 @@ def login_submit(email: str = Form(...), password: str = Form(...)):
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
             cur.execute("INSERT INTO user_sessions (token, user_id) VALUES (%s, %s);", (token, row[0]))
+            cur.execute(
+                "INSERT INTO auth_logs (user_email, action) VALUES (%s, %s);",
+                (clean_email, "LOGIN")
+            )
 
     response = RedirectResponse(url="/dashboard", status_code=303)
     response.set_cookie(key="session_token", value=token, httponly=True, samesite="lax")
     return response
+
+
+def render_reset_form(step: str = "verify", email: str = "", full_name: str = "", error: str = "") -> str:
+    banner = f'<div class="alert error">{html.escape(error)}</div>' if error else ""
+
+    if step == "verify":
+        inner = f"""
+        <h1>Reset Password</h1>
+        {banner}
+        <form method="post" action="/reset-password">
+            <input type="hidden" name="step" value="verify" />
+            <label for="email">Confirm Your Email ID</label>
+            <div class="field-wrap">
+                <input id="email" name="email" type="email" placeholder="Enter registered email" required />
+            </div>
+            <button type="submit" class="submit-btn">Confirm Email</button>
+        </form>
+        <div class="auth-footer">
+            Remembered it? <a href="/login">Back to login</a>
+        </div>
+        """
+    else:
+        inner = f"""
+        <h1>Reset Password</h1>
+        {banner}
+        <div class="alert success">
+            Email confirmed for <strong>{html.escape(full_name)}</strong> ({html.escape(email)})
+        </div>
+        <form method="post" action="/reset-password">
+            <input type="hidden" name="step" value="update" />
+            <input type="hidden" name="email" value="{html.escape(email)}" />
+
+            <label for="new_password">New Password</label>
+            <div class="field-wrap">
+                <input id="new_password" class="pw-input" name="new_password" type="password" minlength="6" placeholder="Min 6 characters" required />
+                <button type="button" class="eye-btn" aria-label="Show password" onclick="togglePassword('new_password', this)">
+                    {EYE_ICON_SVG}
+                </button>
+            </div>
+
+            <label for="confirm_password">Confirm New Password</label>
+            <div class="field-wrap">
+                <input id="confirm_password" class="pw-input" name="confirm_password" type="password" minlength="6" placeholder="Re-enter new password" required />
+                <button type="button" class="eye-btn" aria-label="Show password" onclick="togglePassword('confirm_password', this)">
+                    {EYE_ICON_SVG}
+                </button>
+            </div>
+
+            <button type="submit" class="submit-btn">Reset Password</button>
+        </form>
+        <div class="auth-footer">
+            <a href="/login">Back to login</a>
+        </div>
+        """
+    return render_auth_page("Reset Password", inner)
+
+
+@app.get("/reset-password", response_class=HTMLResponse)
+def reset_password_page():
+    return render_reset_form(step="verify")
+
+
+@app.post("/reset-password", response_class=HTMLResponse)
+def reset_password_submit(
+    step: str = Form(...),
+    email: str = Form(...),
+    new_password: str = Form(""),
+    confirm_password: str = Form("")
+):
+    clean_email = email.strip().lower()
+
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, full_name FROM users WHERE email = %s;", (clean_email,))
+            user_row = cur.fetchone()
+
+            if not user_row:
+                return render_reset_form(step="verify", error="No account found with that email ID.")
+
+            user_id, full_name = user_row
+
+            if step == "verify":
+                return render_reset_form(step="update", email=clean_email, full_name=full_name)
+
+            if len(new_password) < 6:
+                return render_reset_form(
+                    step="update",
+                    email=clean_email,
+                    full_name=full_name,
+                    error="Password must be at least 6 characters."
+                )
+
+            if new_password != confirm_password:
+                return render_reset_form(
+                    step="update",
+                    email=clean_email,
+                    full_name=full_name,
+                    error="Passwords do not match. Try again."
+                )
+
+            pw_hash = hash_password(new_password)
+            cur.execute("UPDATE users SET password_hash = %s WHERE id = %s;", (pw_hash, user_id))
+            cur.execute("DELETE FROM user_sessions WHERE user_id = %s;", (user_id,))
+
+    return RedirectResponse(url="/login?msg=Password+reset+successfully.+Please+log+in.", status_code=303)
 
 
 @app.get("/signup", response_class=HTMLResponse)
@@ -666,6 +802,21 @@ def logout(session_token: Optional[str] = Cookie(default=None)):
     if session_token:
         with psycopg.connect(DB_URL) as conn:
             with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT u.email
+                    FROM users u
+                    JOIN user_sessions s ON s.user_id = u.id
+                    WHERE s.token = %s;
+                    """,
+                    (session_token,)
+                )
+                user_row = cur.fetchone()
+                if user_row:
+                    cur.execute(
+                        "INSERT INTO auth_logs (user_email, action) VALUES (%s, %s);",
+                        (user_row[0], "LOGOUT")
+                    )
                 cur.execute("DELETE FROM user_sessions WHERE token = %s;", (session_token,))
 
     response = RedirectResponse(url="/login?msg=Logged+out+successfully.", status_code=303)
