@@ -1,0 +1,891 @@
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import html
+import os
+import secrets
+from typing import Optional
+from urllib.parse import quote
+
+import psycopg
+from fastapi import Cookie, FastAPI, Form
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+DB_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://app_user:strong_password@127.0.0.1:5432/app_db"
+)
+if DB_URL.startswith("postgres://"):
+    DB_URL = DB_URL.replace("postgres://", "postgresql://", 1)
+
+SITE_NAME = "POTERP.IN"
+
+
+# --- 1. Database Tables Setup ---
+
+def setup_all_tables():
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS workers (
+                    worker_id VARCHAR(30) PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    phone TEXT NOT NULL DEFAULT '',
+                    shift TEXT NOT NULL DEFAULT '',
+                    department TEXT NOT NULL DEFAULT ''
+                );
+            """)
+            cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';")
+            cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS shift TEXT NOT NULL DEFAULT '';")
+            cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS department TEXT NOT NULL DEFAULT '';")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    setup_all_tables()
+    yield
+
+
+app = FastAPI(title=SITE_NAME, lifespan=lifespan)
+
+
+# --- 2. Password Security & Session Helpers ---
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored_hash.split(":", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+        return hmac.compare_digest(actual, expected)
+    except ValueError:
+        return False
+
+
+def get_current_user(session_token: Optional[str]):
+    if not session_token:
+        return None
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.full_name, u.email
+                FROM users u
+                JOIN user_sessions s ON s.user_id = u.id
+                WHERE s.token = %s;
+                """,
+                (session_token,)
+            )
+            return cur.fetchone()
+
+
+# --- 3. Workers CRUD Functions ---
+
+def add_worker(worker_id: str, name: str, role: str, phone: str, shift: str, department: str) -> bool:
+    try:
+        with psycopg.connect(DB_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO workers (worker_id, name, role, phone, shift, department)
+                    VALUES (%s, %s, %s, %s, %s, %s);
+                    """,
+                    (worker_id, name, role, phone, shift, department)
+                )
+        return True
+    except psycopg.errors.UniqueViolation:
+        return False
+
+
+def get_all_workers():
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT worker_id, name, role, phone, shift, department
+                FROM workers
+                ORDER BY worker_id;
+                """
+            )
+            return cur.fetchall()
+
+
+def get_worker_by_id(worker_id: str):
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT worker_id, name, role, phone, shift, department
+                FROM workers
+                WHERE worker_id = %s;
+                """,
+                (worker_id,)
+            )
+            return cur.fetchone()
+
+
+def update_worker(worker_id: str, name: str, role: str, phone: str, shift: str, department: str) -> bool:
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE workers
+                SET name = %s, role = %s, phone = %s, shift = %s, department = %s
+                WHERE worker_id = %s;
+                """,
+                (name, role, phone, shift, department, worker_id)
+            )
+            return cur.rowcount > 0
+
+
+def delete_worker(worker_id: str) -> bool:
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM workers WHERE worker_id = %s;", (worker_id,))
+            return cur.rowcount > 0
+
+
+# --- 4. Sage & Yellow Frosted Auth Layout ---
+
+def render_auth_page(page_title: str, inner_html: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{html.escape(SITE_NAME)} — {html.escape(page_title)}</title>
+    <style>
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+            background-color: #426358;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            overflow: hidden;
+            position: relative;
+        }}
+        .scene {{
+            position: relative;
+            width: min(820px, 100%);
+            min-height: 540px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }}
+        .blob {{
+            position: absolute;
+            background: #fdc437;
+            border-radius: 50%;
+            z-index: 1;
+            pointer-events: none;
+        }}
+        .blob-top {{
+            width: 520px;
+            height: 450px;
+            top: -155px;
+            left: -95px;
+            transform: rotate(-18deg);
+        }}
+        .blob-bottom {{
+            width: 520px;
+            height: 450px;
+            bottom: -165px;
+            right: -95px;
+            transform: rotate(-18deg);
+        }}
+        .glass-container {{
+            position: relative;
+            z-index: 2;
+            width: 100%;
+            min-height: 540px;
+            background: rgba(251, 245, 232, 0.86);
+            backdrop-filter: blur(22px);
+            -webkit-backdrop-filter: blur(22px);
+            border-radius: 28px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 40px 20px;
+            box-shadow: 0 24px 50px rgba(24, 38, 33, 0.18);
+        }}
+        .brand-header {{
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 6px;
+            margin-bottom: 18px;
+        }}
+        .brand-name {{
+            font-size: 15px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            color: #243630;
+        }}
+        .auth-card {{
+            background: #426358;
+            width: 100%;
+            max-width: 325px;
+            padding: 30px 26px 26px;
+            border-radius: 14px;
+            color: #ffffff;
+            box-shadow: 0 12px 28px rgba(31, 49, 43, 0.16);
+        }}
+        .auth-card h1 {{
+            font-size: 22px;
+            font-weight: 600;
+            letter-spacing: -0.01em;
+            margin-bottom: 20px;
+            color: #ffffff;
+        }}
+        label {{
+            display: block;
+            font-size: 11.5px;
+            font-weight: 500;
+            color: #dce7e3;
+            margin-bottom: 6px;
+        }}
+        .field-wrap {{
+            position: relative;
+            margin-bottom: 15px;
+        }}
+        input {{
+            width: 100%;
+            height: 36px;
+            padding: 0 12px;
+            background: #fbf5e8;
+            border: 1px solid transparent;
+            border-radius: 6px;
+            font-size: 13px;
+            color: #243630;
+            outline: none;
+            transition: border-color 0.15s, box-shadow 0.15s;
+        }}
+        input::placeholder {{
+            color: #b5afa3;
+        }}
+        input:focus {{
+            border-color: #fdc437;
+            box-shadow: 0 0 0 2px rgba(253, 196, 55, 0.28);
+        }}
+        .pw-input {{
+            padding-right: 36px;
+        }}
+        .eye-btn {{
+            position: absolute;
+            right: 9px;
+            top: 50%;
+            transform: translateY(-50%);
+            background: none;
+            border: none;
+            cursor: pointer;
+            color: #5b6e67;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 2px;
+        }}
+        .eye-btn:hover {{
+            color: #243630;
+        }}
+        .submit-btn {{
+            width: 100%;
+            height: 36px;
+            margin-top: 8px;
+            background: #fdc437;
+            color: #243630;
+            border: none;
+            border-radius: 6px;
+            font-size: 12.5px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.15s, transform 0.05s;
+        }}
+        .submit-btn:hover {{
+            background: #f5ba27;
+        }}
+        .submit-btn:active {{
+            transform: translateY(1px);
+        }}
+        .alert {{
+            padding: 9px 11px;
+            border-radius: 6px;
+            font-size: 12px;
+            margin-bottom: 14px;
+            line-height: 1.4;
+        }}
+        .alert.error {{
+            background: rgba(255, 224, 224, 0.95);
+            color: #8f1d1d;
+        }}
+        .alert.success {{
+            background: rgba(251, 245, 232, 0.95);
+            color: #24473b;
+        }}
+        .auth-footer {{
+            margin-top: 16px;
+            text-align: center;
+            font-size: 12px;
+            color: #cfe0da;
+        }}
+        .auth-footer a {{
+            color: #fdc437;
+            text-decoration: none;
+            font-weight: 600;
+        }}
+        .auth-footer a:hover {{
+            text-decoration: underline;
+        }}
+    </style>
+</head>
+<body>
+    <div class="scene">
+        <div class="blob blob-top"></div>
+        <div class="blob blob-bottom"></div>
+
+        <div class="glass-container">
+            <div class="brand-header">
+                <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+                    <rect x="6" y="13" width="15" height="15" rx="4" fill="#FDC437"/>
+                    <rect x="14" y="6" width="16" height="15" rx="6" fill="#FDC437"/>
+                </svg>
+                <span class="brand-name">{html.escape(SITE_NAME)}</span>
+            </div>
+            <div class="auth-card">
+                {inner_html}
+            </div>
+        </div>
+    </div>
+
+    <script>
+        function togglePassword(inputId, btn) {{
+            const field = document.getElementById(inputId);
+            if (!field) return;
+            const isHidden = field.type === "password";
+            field.type = isHidden ? "text" : "password";
+            btn.setAttribute("aria-label", isHidden ? "Hide password" : "Show password");
+        }}
+    </script>
+</body>
+</html>"""
+
+
+def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
+    max_width = "960px" if wide else "440px"
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{html.escape(SITE_NAME)} — {html.escape(page_title)}</title>
+    <style>
+        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+            background: #426358;
+            color: #1d1d1f;
+            min-height: 100vh;
+            display: flex;
+            align-items: flex-start;
+            justify-content: center;
+            padding: 40px 20px;
+        }}
+        .card {{
+            background: #fbf5e8;
+            width: 100%;
+            max-width: {max_width};
+            padding: 32px;
+            border-radius: 22px;
+            box-shadow: 0 18px 40px rgba(20, 34, 29, 0.22);
+        }}
+        .topbar {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+            margin-bottom: 24px;
+            padding-bottom: 18px;
+            border-bottom: 1px solid #e3dac7;
+        }}
+        .brand-row {{
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 4px;
+        }}
+        .brand-pill {{
+            background: #426358;
+            color: #fdc437;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            padding: 4px 9px;
+            border-radius: 6px;
+        }}
+        h1 {{ font-size: 24px; font-weight: 600; color: #243630; margin-bottom: 4px; }}
+        h2 {{ font-size: 16px; font-weight: 600; color: #243630; margin-bottom: 14px; }}
+        .subtitle {{ font-size: 14px; color: #5b6e67; margin-bottom: 22px; }}
+        .topbar .subtitle {{ margin-bottom: 0; }}
+        label {{ display: block; font-size: 12px; font-weight: 600; margin-bottom: 6px; color: #3a4f48; }}
+        input {{
+            width: 100%;
+            padding: 10px 12px;
+            background: #ffffff;
+            border: 1px solid #d5ccb9;
+            border-radius: 8px;
+            font-size: 14px;
+            margin-bottom: 14px;
+            outline: none;
+        }}
+        input:focus {{ border-color: #426358; }}
+        .form-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+            gap: 12px;
+            align-items: end;
+        }}
+        .form-grid input {{ margin-bottom: 0; }}
+        button, .btn {{
+            display: inline-block;
+            padding: 10px 16px;
+            background: #fdc437;
+            color: #243630;
+            border: none;
+            border-radius: 8px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            text-decoration: none;
+            text-align: center;
+        }}
+        button:hover, .btn:hover {{ background: #f5ba27; }}
+        button.full {{ width: 100%; margin-top: 4px; }}
+        button.secondary, .btn.secondary {{ background: #426358; color: #ffffff; }}
+        button.secondary:hover, .btn.secondary:hover {{ background: #345047; }}
+        button.danger {{ background: #fde8e8; color: #b42318; padding: 7px 12px; font-size: 13px; }}
+        button.danger:hover {{ background: #fbd5d5; }}
+        .btn.small {{ padding: 7px 12px; font-size: 13px; }}
+        .alert {{
+            padding: 11px 14px;
+            border-radius: 10px;
+            font-size: 13px;
+            margin-bottom: 18px;
+        }}
+        .alert.error {{ background: #fde8e8; color: #b42318; border: 1px solid #f8b4b4; }}
+        .alert.success {{ background: #e6f4ee; color: #24473b; border: 1px solid #b7decb; }}
+        .footer-link {{ text-align: center; margin-top: 18px; font-size: 14px; }}
+        .footer-link a {{ color: #426358; font-weight: 600; text-decoration: none; }}
+        .section-box {{
+            background: #f4ecdc;
+            border: 1px solid #e3dac7;
+            border-radius: 14px;
+            padding: 20px;
+            margin-bottom: 24px;
+        }}
+        .table-wrap {{ overflow-x: auto; }}
+        table {{ width: 100%; border-collapse: collapse; font-size: 14px; background: #ffffff; border-radius: 12px; overflow: hidden; }}
+        th, td {{
+            text-align: left;
+            padding: 12px 12px;
+            border-bottom: 1px solid #eee7d8;
+        }}
+        th {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #5b6e67; background: #f4ecdc; }}
+        .actions {{ display: flex; gap: 8px; align-items: center; }}
+    </style>
+</head>
+<body>
+    <div class="card">
+        {body}
+    </div>
+</body>
+</html>"""
+
+
+EYE_ICON_SVG = """
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+    <circle cx="12" cy="12" r="3"></circle>
+</svg>
+"""
+
+
+# --- 5. Login, Signup & Logout Routes ---
+
+@app.get("/")
+def home(session_token: Optional[str] = Cookie(default=None)):
+    if get_current_user(session_token):
+        return RedirectResponse(url="/dashboard", status_code=303)
+    return RedirectResponse(url="/login", status_code=303)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(error: str = "", msg: str = ""):
+    banner = ""
+    if error:
+        banner = f'<div class="alert error">{html.escape(error)}</div>'
+    elif msg:
+        banner = f'<div class="alert success">{html.escape(msg)}</div>'
+
+    inner = f"""
+    <h1>Login</h1>
+    {banner}
+    <form method="post" action="/login">
+        <label for="email">Email</label>
+        <div class="field-wrap">
+            <input id="email" name="email" type="email" placeholder="Enter email" required />
+        </div>
+
+        <label for="password">Password</label>
+        <div class="field-wrap">
+            <input id="password" class="pw-input" name="password" type="password" placeholder="••••••" required />
+            <button type="button" class="eye-btn" aria-label="Show password" onclick="togglePassword('password', this)">
+                {EYE_ICON_SVG}
+            </button>
+        </div>
+
+        <button type="submit" class="submit-btn">Log In</button>
+    </form>
+    <div class="auth-footer">
+        New to {html.escape(SITE_NAME)}? <a href="/signup">Create account</a>
+    </div>
+    """
+    return render_auth_page("Login", inner)
+
+
+@app.post("/login")
+def login_submit(email: str = Form(...), password: str = Form(...)):
+    clean_email = email.strip().lower()
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, password_hash FROM users WHERE email = %s;", (clean_email,))
+            row = cur.fetchone()
+
+    if not row or not verify_password(password, row[1]):
+        return RedirectResponse(url="/login?error=Invalid+email+or+password.", status_code=303)
+
+    token = secrets.token_urlsafe(32)
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO user_sessions (token, user_id) VALUES (%s, %s);", (token, row[0]))
+
+    response = RedirectResponse(url="/dashboard", status_code=303)
+    response.set_cookie(key="session_token", value=token, httponly=True, samesite="lax")
+    return response
+
+
+@app.get("/signup", response_class=HTMLResponse)
+def signup_page(error: str = ""):
+    banner = f'<div class="alert error">{html.escape(error)}</div>' if error else ""
+    inner = f"""
+    <h1>Create Account</h1>
+    {banner}
+    <form method="post" action="/signup">
+        <label for="full_name">Full Name</label>
+        <div class="field-wrap">
+            <input id="full_name" name="full_name" type="text" placeholder="Enter your name" required />
+        </div>
+
+        <label for="email">Email</label>
+        <div class="field-wrap">
+            <input id="email" name="email" type="email" placeholder="Enter email" required />
+        </div>
+
+        <label for="password">Password</label>
+        <div class="field-wrap">
+            <input id="password" class="pw-input" name="password" type="password" minlength="6" placeholder="Min 6 characters" required />
+            <button type="button" class="eye-btn" aria-label="Show password" onclick="togglePassword('password', this)">
+                {EYE_ICON_SVG}
+            </button>
+        </div>
+
+        <button type="submit" class="submit-btn">Sign Up</button>
+    </form>
+    <div class="auth-footer">
+        Already registered? <a href="/login">Back to login</a>
+    </div>
+    """
+    return render_auth_page("Create Account", inner)
+
+
+@app.post("/signup")
+def signup_submit(full_name: str = Form(...), email: str = Form(...), password: str = Form(...)):
+    clean_name = full_name.strip()
+    clean_email = email.strip().lower()
+
+    if not clean_name or not clean_email or len(password) < 6:
+        return RedirectResponse(
+            url="/signup?error=Fill+all+fields+(password+at+least+6+characters).",
+            status_code=303
+        )
+
+    pw_hash = hash_password(password)
+    try:
+        with psycopg.connect(DB_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO users (full_name, email, password_hash) VALUES (%s, %s, %s);",
+                    (clean_name, clean_email, pw_hash)
+                )
+    except psycopg.errors.UniqueViolation:
+        return RedirectResponse(
+            url="/signup?error=Email+already+registered.",
+            status_code=303
+        )
+
+    return RedirectResponse(url="/login?msg=Account+created.+Please+log+in.", status_code=303)
+
+
+@app.post("/logout")
+def logout(session_token: Optional[str] = Cookie(default=None)):
+    if session_token:
+        with psycopg.connect(DB_URL) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM user_sessions WHERE token = %s;", (session_token,))
+
+    response = RedirectResponse(url="/login?msg=Logged+out+successfully.", status_code=303)
+    response.delete_cookie(key="session_token")
+    return response
+
+
+# --- 6. Protected Workers Directory Dashboard ---
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = "", msg: str = ""):
+    user = get_current_user(session_token)
+    if not user:
+        return RedirectResponse(url="/login?error=Please+log+in+first.", status_code=303)
+
+    _, full_name, email = user
+    workers = get_all_workers()
+
+    banner = ""
+    if error:
+        banner = f'<div class="alert error">{html.escape(error)}</div>'
+    elif msg:
+        banner = f'<div class="alert success">{html.escape(msg)}</div>'
+
+    if not workers:
+        table_html = '<p class="subtitle" style="margin-bottom:0;">No workers found yet. Add your first worker above.</p>'
+    else:
+        rows_html = ""
+        for worker_id, name, role, phone, shift, department in workers:
+            safe_id = quote(worker_id, safe="")
+            rows_html += f"""
+            <tr>
+                <td><strong>{html.escape(worker_id)}</strong></td>
+                <td>{html.escape(name)}</td>
+                <td>{html.escape(role)}</td>
+                <td>{html.escape(department)}</td>
+                <td>{html.escape(shift)}</td>
+                <td>{html.escape(phone)}</td>
+                <td>
+                    <div class="actions">
+                        <a class="btn secondary small" href="/workers/edit/{safe_id}">Edit</a>
+                        <form method="post" action="/workers/delete/{safe_id}" style="margin:0;">
+                            <button type="submit" class="danger">Delete</button>
+                        </form>
+                    </div>
+                </td>
+            </tr>
+            """
+        table_html = f"""
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Name</th>
+                        <th>Role</th>
+                        <th>Department</th>
+                        <th>Shift</th>
+                        <th>Phone</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows_html}
+                </tbody>
+            </table>
+        </div>
+        """
+
+    body = f"""
+    <div class="topbar">
+        <div>
+            <div class="brand-row">
+                <span class="brand-pill">{html.escape(SITE_NAME)}</span>
+            </div>
+            <h1>Workers Directory</h1>
+            <p class="subtitle">Signed in as <strong>{html.escape(full_name)}</strong> ({html.escape(email)})</p>
+        </div>
+        <form method="post" action="/logout" style="margin:0;">
+            <button type="submit" class="secondary">Log Out</button>
+        </form>
+    </div>
+
+    {banner}
+
+    <div class="section-box">
+        <h2>Add a New Worker</h2>
+        <form method="post" action="/workers/add">
+            <div class="form-grid">
+                <div>
+                    <label>Worker ID</label>
+                    <input name="worker_id" placeholder="W01" required />
+                </div>
+                <div>
+                    <label>Name</label>
+                    <input name="name" placeholder="Full Name" required />
+                </div>
+                <div>
+                    <label>Role</label>
+                    <input name="role" placeholder="Cashier / Cook" required />
+                </div>
+                <div>
+                    <label>Department</label>
+                    <input name="department" placeholder="Operations" required />
+                </div>
+                <div>
+                    <label>Shift</label>
+                    <input name="shift" placeholder="Morning" required />
+                </div>
+                <div>
+                    <label>Phone</label>
+                    <input name="phone" placeholder="9876543210" required />
+                </div>
+                <div>
+                    <button type="submit" style="width:100%;">Add Worker</button>
+                </div>
+            </div>
+        </form>
+    </div>
+
+    <h2>Saved Workers ({len(workers)})</h2>
+    {table_html}
+    """
+    return render_dashboard_page("Workers Directory", body, wide=True)
+
+
+@app.post("/workers/add")
+def create_worker_route(
+    session_token: Optional[str] = Cookie(default=None),
+    worker_id: str = Form(...),
+    name: str = Form(...),
+    role: str = Form(...),
+    department: str = Form(...),
+    shift: str = Form(...),
+    phone: str = Form(...)
+):
+    if not get_current_user(session_token):
+        return RedirectResponse(url="/login?error=Please+log+in+first.", status_code=303)
+
+    w_id = worker_id.strip()
+    w_name = name.strip()
+    w_role = role.strip()
+    w_dept = department.strip()
+    w_shift = shift.strip()
+    w_phone = phone.strip()
+
+    if not all([w_id, w_name, w_role, w_dept, w_shift, w_phone]):
+        return RedirectResponse(url="/dashboard?error=All+worker+fields+are+required.", status_code=303)
+
+    if add_worker(w_id, w_name, w_role, w_phone, w_shift, w_dept):
+        return RedirectResponse(url=f"/dashboard?msg=Added+worker+{quote(w_id)}.", status_code=303)
+    return RedirectResponse(url=f"/dashboard?error=Worker+ID+{quote(w_id)}+already+exists.", status_code=303)
+
+
+@app.get("/workers/edit/{worker_id}", response_class=HTMLResponse)
+def edit_worker_page(worker_id: str, session_token: Optional[str] = Cookie(default=None)):
+    if not get_current_user(session_token):
+        return RedirectResponse(url="/login?error=Please+log+in+first.", status_code=303)
+
+    existing = get_worker_by_id(worker_id)
+    if not existing:
+        return RedirectResponse(url="/dashboard?error=Worker+not+found.", status_code=303)
+
+    w_id, name, role, phone, shift, department = existing
+    safe_id = quote(w_id, safe="")
+
+    body = f"""
+    <div class="brand-row">
+        <span class="brand-pill">{html.escape(SITE_NAME)}</span>
+    </div>
+    <h1>Edit Worker ({html.escape(w_id)})</h1>
+    <p class="subtitle">Update details in PostgreSQL</p>
+    <form method="post" action="/workers/edit/{safe_id}">
+        <label>Name</label>
+        <input name="name" value="{html.escape(name)}" required />
+
+        <label>Role</label>
+        <input name="role" value="{html.escape(role)}" required />
+
+        <label>Department</label>
+        <input name="department" value="{html.escape(department)}" required />
+
+        <label>Shift</label>
+        <input name="shift" value="{html.escape(shift)}" required />
+
+        <label>Phone</label>
+        <input name="phone" value="{html.escape(phone)}" required />
+
+        <button type="submit" class="full">Save Changes</button>
+    </form>
+    <div class="footer-link">
+        <a href="/dashboard">Cancel and go back</a>
+    </div>
+    """
+    return render_dashboard_page(f"Edit {w_id}", body, wide=False)
+
+
+@app.post("/workers/edit/{worker_id}")
+def edit_worker_submit(
+    worker_id: str,
+    session_token: Optional[str] = Cookie(default=None),
+    name: str = Form(...),
+    role: str = Form(...),
+    department: str = Form(...),
+    shift: str = Form(...),
+    phone: str = Form(...)
+):
+    if not get_current_user(session_token):
+        return RedirectResponse(url="/login?error=Please+log+in+first.", status_code=303)
+
+    if update_worker(worker_id, name.strip(), role.strip(), phone.strip(), shift.strip(), department.strip()):
+        return RedirectResponse(url=f"/dashboard?msg=Updated+worker+{quote(worker_id)}.", status_code=303)
+    return RedirectResponse(url="/dashboard?error=Could+not+update+worker.", status_code=303)
+
+
+@app.post("/workers/delete/{worker_id}")
+def delete_worker_route(worker_id: str, session_token: Optional[str] = Cookie(default=None)):
+    if not get_current_user(session_token):
+        return RedirectResponse(url="/login?error=Please+log+in+first.", status_code=303)
+
+    if delete_worker(worker_id):
+        return RedirectResponse(url=f"/dashboard?msg=Deleted+worker+{quote(worker_id)}.", status_code=303)
+    return RedirectResponse(url="/dashboard?error=Worker+not+found.", status_code=303)
