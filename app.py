@@ -1,11 +1,13 @@
+import base64
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import html
 import json
 import os
 import secrets
+import time
 from typing import Optional
 from urllib.parse import quote
 import urllib.request
@@ -25,6 +27,7 @@ if DB_URL.startswith("postgres://"):
 SITE_NAME = "POTERP.IN"
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "")
 SENDER_EMAIL = os.getenv("SENDER_EMAIL", "harris15374@gmail.com")
+CAPTCHA_SECRET = hashlib.sha256(f"poterp-captcha:{DB_URL}".encode("utf-8")).digest()
 
 
 # --- 1. Database Tables Setup ---
@@ -57,6 +60,18 @@ def setup_all_tables():
                 );
             """)
             cur.execute("""
+                CREATE TABLE IF NOT EXISTS login_otps (
+                    challenge_token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    user_email TEXT NOT NULL,
+                    full_name TEXT NOT NULL,
+                    otp_code TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    expires_at TIMESTAMPTZ NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS workers (
                     worker_id VARCHAR(30) PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -80,7 +95,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title=SITE_NAME, lifespan=lifespan)
 
 
-# --- 2. Password Security, Email & Session Helpers ---
+# --- 2. Password Security, CAPTCHA, Email & Session Helpers ---
 
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
@@ -96,6 +111,70 @@ def verify_password(password: str, stored_hash: str) -> bool:
         actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
         return hmac.compare_digest(actual, expected)
     except ValueError:
+        return False
+
+
+def generate_captcha() -> tuple[str, str]:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    code = "".join(secrets.choice(alphabet) for _ in range(5))
+    expires_ts = int(time.time()) + 300
+    sig = hmac.new(
+        CAPTCHA_SECRET,
+        f"{code}:{expires_ts}".encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+    token = f"{expires_ts}:{sig}"
+
+    lines = []
+    for _ in range(4):
+        x1, y1 = secrets.randbelow(130), secrets.randbelow(36)
+        x2, y2 = secrets.randbelow(130), secrets.randbelow(36)
+        color = "#426358" if secrets.randbelow(2) == 0 else "#d99b16"
+        lines.append(
+            f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" '
+            f'stroke="{color}" stroke-width="1.2" opacity="0.45" />'
+        )
+
+    dots = []
+    for _ in range(14):
+        cx, cy = secrets.randbelow(126) + 2, secrets.randbelow(32) + 2
+        dots.append(f'<circle cx="{cx}" cy="{cy}" r="1.1" fill="#426358" opacity="0.35" />')
+
+    chars = []
+    for idx, ch in enumerate(code):
+        x = 14 + idx * 22
+        y = 25 + (secrets.randbelow(5) - 2)
+        angle = secrets.randbelow(25) - 12
+        chars.append(
+            f'<text x="{x}" y="{y}" font-family="monospace" font-size="20" '
+            f'font-weight="700" fill="#243630" transform="rotate({angle} {x} {y})">{ch}</text>'
+        )
+
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="130" height="36" viewBox="0 0 130 36">'
+        '<rect width="130" height="36" rx="6" fill="#fbf5e8" />'
+        + "".join(lines)
+        + "".join(dots)
+        + "".join(chars)
+        + "</svg>"
+    )
+    data_uri = "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    return data_uri, token
+
+
+def verify_captcha(user_input: str, captcha_token: str) -> bool:
+    try:
+        expires_str, sig = captcha_token.split(":", 1)
+        if int(time.time()) > int(expires_str):
+            return False
+        clean_code = user_input.strip().upper()
+        expected_sig = hmac.new(
+            CAPTCHA_SECRET,
+            f"{clean_code}:{expires_str}".encode("utf-8"),
+            hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig, expected_sig)
+    except (ValueError, TypeError):
         return False
 
 
@@ -116,11 +195,67 @@ def get_current_user(session_token: Optional[str]):
             return cur.fetchone()
 
 
-def send_login_confirmation_email(user_email: str, full_name: str, login_time_ist: str):
+def send_brevo_email(to_email: str, full_name: str, subject: str, html_body: str, log_tag: str):
     if not BREVO_API_KEY:
-        print("[Email skipped] BREVO_API_KEY is not configured.")
+        print(f"[{log_tag} skipped] BREVO_API_KEY is not configured.")
         return
 
+    payload = {
+        "sender": {"name": SITE_NAME, "email": SENDER_EMAIL},
+        "to": [{"email": to_email, "name": full_name}],
+        "subject": subject,
+        "htmlContent": html_body,
+    }
+
+    req = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "accept": "application/json",
+            "content-type": "application/json",
+            "api-key": BREVO_API_KEY,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            print(f"[{log_tag} sent] to={to_email} status={resp.status}")
+    except Exception as exc:
+        print(f"[{log_tag} failed] to={to_email} error={exc}")
+
+
+def send_login_otp_email(user_email: str, full_name: str, otp_code: str):
+    print(f"[Login OTP generated] to={user_email} otp={otp_code}")
+    html_body = f"""
+    <div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#426358;padding:24px;">
+      <div style="max-width:480px;margin:0 auto;background:#fbf5e8;border-radius:16px;padding:28px;color:#243630;">
+        <span style="background:#426358;color:#fdc437;font-size:11px;font-weight:700;letter-spacing:0.08em;padding:4px 9px;border-radius:6px;">
+          {html.escape(SITE_NAME)}
+        </span>
+        <h2 style="margin:14px 0 8px;font-size:20px;">Your Login OTP</h2>
+        <p style="font-size:14px;line-height:1.5;">
+          Hi <strong>{html.escape(full_name)}</strong>, use the 6-digit One-Time Password below to complete your sign-in to <strong>{html.escape(SITE_NAME)}</strong>:
+        </p>
+        <div style="background:#426358;color:#fdc437;font-size:28px;font-weight:700;letter-spacing:0.24em;text-align:center;border-radius:10px;padding:14px;margin:18px 0;">
+          {html.escape(otp_code)}
+        </div>
+        <p style="font-size:12px;color:#5b6e67;margin-bottom:0;">
+          This OTP expires in 5 minutes. Do not share this code with anyone.
+        </p>
+      </div>
+    </div>
+    """
+    send_brevo_email(
+        to_email=user_email,
+        full_name=full_name,
+        subject=f"{SITE_NAME} — Your Login OTP ({otp_code})",
+        html_body=html_body,
+        log_tag="Login OTP email"
+    )
+
+
+def send_login_confirmation_email(user_email: str, full_name: str, login_time_ist: str):
     html_body = f"""
     <div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#426358;padding:24px;">
       <div style="max-width:480px;margin:0 auto;background:#fbf5e8;border-radius:16px;padding:28px;color:#243630;">
@@ -141,30 +276,13 @@ def send_login_confirmation_email(user_email: str, full_name: str, login_time_is
       </div>
     </div>
     """
-
-    payload = {
-        "sender": {"name": SITE_NAME, "email": SENDER_EMAIL},
-        "to": [{"email": user_email, "name": full_name}],
-        "subject": f"{SITE_NAME} — Login Confirmation",
-        "htmlContent": html_body,
-    }
-
-    req = urllib.request.Request(
-        "https://api.brevo.com/v3/smtp/email",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "accept": "application/json",
-            "content-type": "application/json",
-            "api-key": BREVO_API_KEY,
-        },
-        method="POST",
+    send_brevo_email(
+        to_email=user_email,
+        full_name=full_name,
+        subject=f"{SITE_NAME} — Login Confirmation",
+        html_body=html_body,
+        log_tag="Login confirmation email"
     )
-
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            print(f"[Login email sent] to={user_email} status={resp.status}")
-    except Exception as exc:
-        print(f"[Login email failed] to={user_email} error={exc}")
 
 
 # --- 3. Workers CRUD Functions ---
@@ -252,13 +370,13 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             align-items: center;
             justify-content: center;
             padding: 24px;
-            overflow: hidden;
+            overflow-x: hidden;
             position: relative;
         }}
         .scene {{
             position: relative;
             width: min(820px, 100%);
-            min-height: 540px;
+            min-height: 560px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -288,7 +406,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             position: relative;
             z-index: 2;
             width: 100%;
-            min-height: 540px;
+            min-height: 560px;
             background: rgba(251, 245, 232, 0.86);
             backdrop-filter: blur(22px);
             -webkit-backdrop-filter: blur(22px);
@@ -297,7 +415,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            padding: 40px 20px;
+            padding: 36px 20px;
             box-shadow: 0 24px 50px rgba(24, 38, 33, 0.18);
         }}
         .brand-header {{
@@ -305,7 +423,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             flex-direction: column;
             align-items: center;
             gap: 6px;
-            margin-bottom: 18px;
+            margin-bottom: 16px;
         }}
         .brand-name {{
             font-size: 15px;
@@ -316,8 +434,8 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
         .auth-card {{
             background: #426358;
             width: 100%;
-            max-width: 325px;
-            padding: 30px 26px 26px;
+            max-width: 340px;
+            padding: 28px 26px 24px;
             border-radius: 14px;
             color: #ffffff;
             box-shadow: 0 12px 28px rgba(31, 49, 43, 0.16);
@@ -326,7 +444,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             font-size: 22px;
             font-weight: 600;
             letter-spacing: -0.01em;
-            margin-bottom: 20px;
+            margin-bottom: 18px;
             color: #ffffff;
         }}
         label {{
@@ -338,7 +456,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
         }}
         .field-wrap {{
             position: relative;
-            margin-bottom: 15px;
+            margin-bottom: 14px;
         }}
         input {{
             width: 100%;
@@ -362,6 +480,49 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
         .pw-input {{
             padding-right: 36px;
         }}
+        .otp-input {{
+            text-align: center;
+            font-size: 18px;
+            font-weight: 700;
+            letter-spacing: 0.28em;
+            font-family: monospace;
+        }}
+        .captcha-row {{
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 14px;
+        }}
+        .captcha-img {{
+            width: 130px;
+            height: 36px;
+            border-radius: 6px;
+            flex-shrink: 0;
+            display: block;
+        }}
+        .refresh-btn {{
+            height: 36px;
+            padding: 0 9px;
+            background: rgba(251, 245, 232, 0.18);
+            color: #fdc437;
+            border: 1px solid rgba(253, 196, 55, 0.45);
+            border-radius: 6px;
+            font-size: 14px;
+            font-weight: 700;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }}
+        .refresh-btn:hover {{
+            background: rgba(251, 245, 232, 0.28);
+        }}
+        .captcha-input {{
+            text-transform: uppercase;
+            letter-spacing: 0.12em;
+            font-weight: 600;
+        }}
         .eye-btn {{
             position: absolute;
             right: 9px;
@@ -382,7 +543,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
         .forgot-row {{
             display: flex;
             justify-content: flex-end;
-            margin-top: -8px;
+            margin-top: -6px;
             margin-bottom: 12px;
         }}
         .forgot-row a {{
@@ -397,7 +558,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
         .submit-btn {{
             width: 100%;
             height: 36px;
-            margin-top: 8px;
+            margin-top: 6px;
             background: #fdc437;
             color: #243630;
             border: none;
@@ -412,6 +573,21 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
         }}
         .submit-btn:active {{
             transform: translateY(1px);
+        }}
+        .secondary-btn {{
+            width: 100%;
+            height: 34px;
+            margin-top: 8px;
+            background: transparent;
+            color: #fdc437;
+            border: 1px solid rgba(253, 196, 55, 0.55);
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+        }}
+        .secondary-btn:hover {{
+            background: rgba(253, 196, 55, 0.12);
         }}
         .alert {{
             padding: 9px 11px;
@@ -615,7 +791,54 @@ EYE_ICON_SVG = """
 """
 
 
-# --- 5. Login, Signup, Reset Password & Logout Routes ---
+def render_login_otp_page(challenge_token: str, email: str, error: str = "", info: str = "") -> str:
+    banner = ""
+    if error:
+        banner = f'<div class="alert error">{html.escape(error)}</div>'
+    elif info:
+        banner = f'<div class="alert success">{html.escape(info)}</div>'
+    else:
+        banner = (
+            f'<div class="alert success">'
+            f'We sent a 6-digit OTP to <strong>{html.escape(email)}</strong>. It expires in 5 minutes.'
+            f'</div>'
+        )
+
+    inner = f"""
+    <h1>Verify Login OTP</h1>
+    {banner}
+    <form method="post" action="/login/verify-otp">
+        <input type="hidden" name="challenge_token" value="{html.escape(challenge_token)}" />
+        <label for="otp">Enter 6-Digit OTP</label>
+        <div class="field-wrap">
+            <input
+                id="otp"
+                class="otp-input"
+                name="otp"
+                type="text"
+                inputmode="numeric"
+                pattern="[0-9]{{6}}"
+                maxlength="6"
+                placeholder="••••••"
+                autocomplete="one-time-code"
+                required
+                autofocus
+            />
+        </div>
+        <button type="submit" class="submit-btn">Verify &amp; Log In</button>
+    </form>
+    <form method="post" action="/login/resend-otp">
+        <input type="hidden" name="challenge_token" value="{html.escape(challenge_token)}" />
+        <button type="submit" class="secondary-btn">Resend OTP</button>
+    </form>
+    <div class="auth-footer">
+        Wrong account? <a href="/login">Back to login</a>
+    </div>
+    """
+    return render_auth_page("Verify OTP", inner)
+
+
+# --- 5. Login (CAPTCHA + OTP), Signup, Reset Password & Logout Routes ---
 
 @app.get("/")
 def home(session_token: Optional[str] = Cookie(default=None)):
@@ -632,10 +855,14 @@ def login_page(error: str = "", msg: str = ""):
     elif msg:
         banner = f'<div class="alert success">{html.escape(msg)}</div>'
 
+    captcha_img, captcha_token = generate_captcha()
+
     inner = f"""
     <h1>Login</h1>
     {banner}
     <form method="post" action="/login">
+        <input type="hidden" name="captcha_token" value="{html.escape(captcha_token)}" />
+
         <label for="email">Email</label>
         <div class="field-wrap">
             <input id="email" name="email" type="email" placeholder="Enter email" required />
@@ -649,11 +876,27 @@ def login_page(error: str = "", msg: str = ""):
             </button>
         </div>
 
+        <label for="captcha_code">Security CAPTCHA</label>
+        <div class="captcha-row">
+            <img src="{captcha_img}" alt="CAPTCHA code" class="captcha-img" />
+            <a href="/login" class="refresh-btn" title="Refresh CAPTCHA" aria-label="Refresh CAPTCHA">&#8635;</a>
+            <input
+                id="captcha_code"
+                class="captcha-input"
+                name="captcha_code"
+                type="text"
+                maxlength="5"
+                placeholder="Code"
+                autocomplete="off"
+                required
+            />
+        </div>
+
         <div class="forgot-row">
             <a href="/reset-password">Reset Password?</a>
         </div>
 
-        <button type="submit" class="submit-btn">Log In</button>
+        <button type="submit" class="submit-btn">Send Login OTP</button>
     </form>
     <div class="auth-footer">
         New to {html.escape(SITE_NAME)}? <a href="/signup">Create account</a>
@@ -662,8 +905,17 @@ def login_page(error: str = "", msg: str = ""):
     return render_auth_page("Login", inner)
 
 
-@app.post("/login")
-def login_submit(background_tasks: BackgroundTasks, email: str = Form(...), password: str = Form(...)):
+@app.post("/login", response_class=HTMLResponse)
+def login_submit(
+    background_tasks: BackgroundTasks,
+    email: str = Form(...),
+    password: str = Form(...),
+    captcha_code: str = Form(...),
+    captcha_token: str = Form(...)
+):
+    if not verify_captcha(captcha_code, captcha_token):
+        return RedirectResponse(url="/login?error=Invalid+or+expired+CAPTCHA.+Try+again.", status_code=303)
+
     clean_email = email.strip().lower()
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
@@ -674,21 +926,111 @@ def login_submit(background_tasks: BackgroundTasks, email: str = Form(...), pass
         return RedirectResponse(url="/login?error=Invalid+email+or+password.", status_code=303)
 
     user_id, full_name, _ = row
-    token = secrets.token_urlsafe(32)
+    challenge_token = secrets.token_urlsafe(32)
+    otp_code = f"{secrets.randbelow(1_000_000):06d}"
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor() as cur:
-            cur.execute("INSERT INTO user_sessions (token, user_id) VALUES (%s, %s);", (token, user_id))
+            cur.execute("DELETE FROM login_otps WHERE user_id = %s OR expires_at < NOW();", (user_id,))
+            cur.execute(
+                """
+                INSERT INTO login_otps (challenge_token, user_id, user_email, full_name, otp_code, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s);
+                """,
+                (challenge_token, user_id, clean_email, full_name, otp_code, expires_at)
+            )
+
+    background_tasks.add_task(send_login_otp_email, clean_email, full_name, otp_code)
+    return render_login_otp_page(challenge_token=challenge_token, email=clean_email)
+
+
+@app.post("/login/verify-otp", response_class=HTMLResponse)
+def login_verify_otp(
+    background_tasks: BackgroundTasks,
+    challenge_token: str = Form(...),
+    otp: str = Form(...)
+):
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT user_id, user_email, full_name, otp_code, attempts, expires_at
+                FROM login_otps
+                WHERE challenge_token = %s;
+                """,
+                (challenge_token,)
+            )
+            row = cur.fetchone()
+
+            if not row:
+                return RedirectResponse(url="/login?error=OTP+session+expired.+Please+log+in+again.", status_code=303)
+
+            user_id, user_email, full_name, expected_otp, attempts, expires_at = row
+
+            if datetime.now(timezone.utc) > expires_at:
+                cur.execute("DELETE FROM login_otps WHERE challenge_token = %s;", (challenge_token,))
+                return RedirectResponse(url="/login?error=OTP+expired.+Please+log+in+again.", status_code=303)
+
+            if attempts >= 5:
+                cur.execute("DELETE FROM login_otps WHERE challenge_token = %s;", (challenge_token,))
+                return RedirectResponse(url="/login?error=Too+many+wrong+OTP+attempts.+Log+in+again.", status_code=303)
+
+            if not hmac.compare_digest(otp.strip(), expected_otp):
+                cur.execute(
+                    "UPDATE login_otps SET attempts = attempts + 1 WHERE challenge_token = %s;",
+                    (challenge_token,)
+                )
+                return render_login_otp_page(
+                    challenge_token=challenge_token,
+                    email=user_email,
+                    error="Incorrect 6-digit OTP. Check your inbox and try again."
+                )
+
+            cur.execute("DELETE FROM login_otps WHERE challenge_token = %s;", (challenge_token,))
+            session_token = secrets.token_urlsafe(32)
+            cur.execute("INSERT INTO user_sessions (token, user_id) VALUES (%s, %s);", (session_token, user_id))
             cur.execute(
                 "INSERT INTO auth_logs (user_email, action) VALUES (%s, %s);",
-                (clean_email, "LOGIN")
+                (user_email, "LOGIN")
             )
 
     login_time_ist = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
-    background_tasks.add_task(send_login_confirmation_email, clean_email, full_name, login_time_ist)
+    background_tasks.add_task(send_login_confirmation_email, user_email, full_name, login_time_ist)
 
     response = RedirectResponse(url="/dashboard", status_code=303)
-    response.set_cookie(key="session_token", value=token, httponly=True, samesite="lax")
+    response.set_cookie(key="session_token", value=session_token, httponly=True, samesite="lax")
     return response
+
+
+@app.post("/login/resend-otp", response_class=HTMLResponse)
+def login_resend_otp(background_tasks: BackgroundTasks, challenge_token: str = Form(...)):
+    new_otp = f"{secrets.randbelow(1_000_000):06d}"
+    new_expiry = datetime.now(timezone.utc) + timedelta(minutes=5)
+
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE login_otps
+                SET otp_code = %s, attempts = 0, expires_at = %s
+                WHERE challenge_token = %s
+                RETURNING user_email, full_name;
+                """,
+                (new_otp, new_expiry, challenge_token)
+            )
+            row = cur.fetchone()
+
+    if not row:
+        return RedirectResponse(url="/login?error=OTP+session+expired.+Please+log+in+again.", status_code=303)
+
+    user_email, full_name = row
+    background_tasks.add_task(send_login_otp_email, user_email, full_name, new_otp)
+    return render_login_otp_page(
+        challenge_token=challenge_token,
+        email=user_email,
+        info=f"A new 6-digit OTP was sent to {user_email}."
+    )
 
 
 def render_reset_form(step: str = "verify", email: str = "", full_name: str = "", error: str = "") -> str:
