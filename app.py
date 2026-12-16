@@ -7,15 +7,13 @@ import html
 import json
 import os
 import secrets
+import statistics
 import time
 from typing import Optional
 from urllib.parse import quote
 import urllib.request
 from zoneinfo import ZoneInfo
 
-import numpy as np
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import psycopg
 from fastapi import BackgroundTasks, Cookie, FastAPI, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -99,8 +97,8 @@ def setup_all_tables():
                 );
             """)
             cur.execute("SELECT COUNT(*) FROM operations_metrics;")
-            row = cur.fetchone()
-            if row and row[0] == 0:
+            count_row = cur.fetchone()
+            if count_row is not None and count_row[0] == 0:
                 seed_orders = [
                     ("ORD-101", 6.2, 420.0),
                     ("ORD-102", 7.4, 580.0),
@@ -348,7 +346,7 @@ def get_operations_metrics():
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT order_ref, prep_mins, bill_amount
+                SELECT id, order_ref, prep_mins, bill_amount
                 FROM operations_metrics
                 ORDER BY id ASC;
                 """
@@ -365,105 +363,127 @@ def add_operation_metric(order_ref: str, prep_mins: float, bill_amount: float):
             )
 
 
+def delete_operation_metric(metric_id: int) -> bool:
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM operations_metrics WHERE id = %s;", (metric_id,))
+            return cur.rowcount > 0
+
+
 def build_sla_distribution_chart(rows, sla_target: float = 10.0) -> tuple[str, dict]:
-    values = np.array([float(r[1]) for r in rows], dtype=float)
-    refs = [str(r[0]) for r in rows]
+    if not rows:
+        empty_stats = {
+            "count": 0,
+            "mean": "0.0m",
+            "median": "0.0m",
+            "on_time_rate": "100%",
+            "breaches": 0,
+            "revenue": "₹0",
+        }
+        return '<p class="subtitle" style="padding:16px;margin:0;">No orders logged yet. Add an order below to view the chart.</p>', empty_stats
 
-    mean_val = float(np.mean(values))
-    median_val = float(np.median(values))
-    std_val = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
-    q1, q3 = np.percentile(values, [25, 75])
-    iqr = float(q3 - q1)
-    outlier_count = int(np.sum((values < q1 - 1.5 * iqr) | (values > q3 + 1.5 * iqr)))
-    sla_breaches = int(np.sum(values > sla_target))
+    refs = [str(r[1]) for r in rows]
+    values = [float(r[2]) for r in rows]
+    bills = [float(r[3]) for r in rows]
 
-    bw = max(1.06 * (std_val if std_val > 0 else 1.0) * (len(values) ** (-0.2)), 0.25)
-    pad = max(bw * 1.5, 0.8)
-    x_grid = np.linspace(max(0.0, float(values.min()) - pad), float(values.max()) + pad, 200)
-    diffs = (x_grid[:, None] - values[None, :]) / bw
-    y_kde = np.mean(np.exp(-0.5 * (diffs ** 2)), axis=1) / (bw * np.sqrt(2.0 * np.pi))
+    mean_val = statistics.mean(values)
+    median_val = statistics.median(values)
+    breaches = sum(1 for v in values if v > sla_target)
+    on_time_pct = round(((len(values) - breaches) / len(values)) * 100)
+    total_rev = sum(bills)
 
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.07,
-        row_heights=[0.74, 0.26],
-    )
+    # Cap visual axis at 24 mins so extreme outliers (e.g. 87m) do not squish normal 6-14m bars
+    visual_cap = max(18.0, min(max(values), 24.0))
+    sla_bottom_pct = round((sla_target / visual_cap) * 100, 1)
 
-    fig.add_trace(
-        go.Histogram(
-            x=values,
-            histnorm="probability density",
-            name="Order Frequency",
-            marker_color="#426358",
-            opacity=0.62,
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=x_grid,
-            y=y_kde,
-            mode="lines",
-            name="KDE Density Curve",
-            line=dict(color="#e09f1f", width=3),
-        ),
-        row=1,
-        col=1,
-    )
-    fig.add_trace(
-        go.Box(
-            x=values,
-            text=refs,
-            name="Spread & Outliers",
-            marker_color="#426358",
-            boxpoints="outliers",
-            hovertemplate="Order: %{text}<br>Prep Time: %{x:.1f} mins<extra></extra>",
-            showlegend=False,
-        ),
-        row=2,
-        col=1,
-    )
+    bars_html = []
+    for ref, val, bill in zip(refs, values, bills):
+        if val <= sla_target:
+            bar_color = "#426358"
+            status_text = "On-Time (≤ 10m)"
+        elif val <= 15.0:
+            bar_color = "#e09f1f"
+            status_text = "Slight Delay (10–15m)"
+        else:
+            bar_color = "#b42318"
+            status_text = "Critical Delay (> 15m)"
 
-    fig.add_vline(
-        x=sla_target,
-        line_dash="dash",
-        line_color="#b42318",
-        annotation_text=f"SLA Limit: {sla_target:.0f}m",
-        annotation_position="top right",
-        row=1,
-        col=1,
-    )
-    fig.add_vline(x=sla_target, line_dash="dash", line_color="#b42318", row=2, col=1)
+        height_pct = min(100.0, max(6.0, round((val / visual_cap) * 100, 1)))
+        val_label = f"{val:.1f}m!" if val > visual_cap else f"{val:.1f}m"
+        tooltip = f"{ref}: {val:.1f} mins • {status_text} • Bill ₹{bill:,.0f}"
 
-    fig.update_layout(
-        title=dict(
-            text="Kitchen Order Preparation Time Distribution (Histogram + KDE + Boxplot)",
-            x=0.5,
-            font=dict(size=15, color="#243630"),
-        ),
-        template="plotly_white",
-        paper_bgcolor="#ffffff",
-        plot_bgcolor="#ffffff",
-        height=390,
-        margin=dict(l=48, r=24, t=58, b=44),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
-    )
-    fig.update_yaxes(title_text="Density", row=1, col=1)
-    fig.update_yaxes(showticklabels=False, row=2, col=1)
-    fig.update_xaxes(title_text="Preparation Time (minutes)", row=2, col=1)
+        bars_html.append(f"""
+        <div class="bar-col" title="{html.escape(tooltip)}">
+            <span class="bar-val" style="color:{bar_color};">{html.escape(val_label)}</span>
+            <div class="bar-track">
+                <div class="bar-fill" style="height:{height_pct}%;background:{bar_color};"></div>
+            </div>
+            <span class="bar-lbl">{html.escape(ref)}</span>
+        </div>
+        """)
+
+    total_orders = len(values)
+    buckets = [
+        ("Fast (< 8m)", sum(1 for v in values if v < 8.0), "#2f6f5e"),
+        ("On-Time (8–10m)", sum(1 for v in values if 8.0 <= v <= sla_target), "#5c8d7d"),
+        ("Delayed (10–15m)", sum(1 for v in values if sla_target < v <= 15.0), "#e09f1f"),
+        ("Outlier (> 15m)", sum(1 for v in values if v > 15.0), "#b42318"),
+    ]
+
+    bucket_rows_html = []
+    for b_label, b_count, b_color in buckets:
+        b_pct = round((b_count / total_orders) * 100) if total_orders else 0
+        bar_w = max(b_pct, 2) if b_count > 0 else 0
+        unit_word = "order" if b_count == 1 else "orders"
+        bucket_rows_html.append(f"""
+        <div class="bucket-row">
+            <div class="bucket-name">{html.escape(b_label)}</div>
+            <div class="bucket-track">
+                <div class="bucket-fill" style="width:{bar_w}%;background:{b_color};"></div>
+            </div>
+            <div class="bucket-stat">{b_count} {unit_word} ({b_pct}%)</div>
+        </div>
+        """)
+
+    chart_html = f"""
+    <div class="sla-chart-wrap">
+        <div class="chart-header-row">
+            <div>
+                <div class="chart-title">Order-by-Order Preparation Time (Minutes)</div>
+                <div class="chart-sub">Hover any bar for order details • Dashed line marks the {sla_target:.0f}-minute SLA target</div>
+            </div>
+            <div class="chart-legend">
+                <span><i style="background:#426358;"></i>On-Time (≤10m)</span>
+                <span><i style="background:#e09f1f;"></i>Delayed (10–15m)</span>
+                <span><i style="background:#b42318;"></i>Critical (&gt;15m)</span>
+            </div>
+        </div>
+
+        <div class="bar-chart-area">
+            <div class="sla-line" style="bottom:{sla_bottom_pct}%;">
+                <span>SLA Target: {sla_target:.0f}m</span>
+            </div>
+            <div class="bars-grid">
+                {''.join(bars_html)}
+            </div>
+        </div>
+
+        <div class="bucket-section">
+            <div class="chart-title" style="margin-bottom:10px;">Orders Grouped by Speed Category</div>
+            {''.join(bucket_rows_html)}
+        </div>
+    </div>
+    """
 
     stats = {
-        "count": len(values),
-        "mean": f"{mean_val:.2f}m",
-        "median": f"{median_val:.2f}m",
-        "std": f"{std_val:.2f}m",
-        "outliers": outlier_count,
-        "breaches": sla_breaches,
+        "count": total_orders,
+        "mean": f"{mean_val:.1f}m",
+        "median": f"{median_val:.1f}m",
+        "on_time_rate": f"{on_time_pct}%",
+        "breaches": breaches,
+        "revenue": f"₹{total_rev:,.0f}",
     }
-    return fig.to_html(full_html=False, include_plotlyjs="cdn"), stats
+    return chart_html, stats
 
 
 def add_worker(worker_id: str, name: str, role: str, phone: str, shift: str, department: str) -> bool:
@@ -478,7 +498,7 @@ def add_worker(worker_id: str, name: str, role: str, phone: str, shift: str, dep
                     (worker_id, name, role, phone, shift, department)
                 )
         return True
-    except psycopg.errors.UniqueViolation:
+    except psycopg.IntegrityError:
         return False
 
 
@@ -930,17 +950,179 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             font-weight: 700;
             color: #243630;
         }}
-        .kpi-value.warn {{
-            color: #b42318;
-        }}
+        .kpi-value.good {{ color: #2f6f5e; }}
+        .kpi-value.warn {{ color: #b42318; }}
         .chart-frame {{
             background: #ffffff;
             border: 1px solid #e3dac7;
             border-radius: 12px;
-            padding: 8px;
+            padding: 18px;
             margin-bottom: 16px;
+        }}
+        .chart-header-row {{
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 10px;
+            margin-bottom: 14px;
+        }}
+        .chart-title {{
+            font-size: 14.5px;
+            font-weight: 700;
+            color: #243630;
+        }}
+        .chart-sub {{
+            font-size: 12px;
+            color: #5b6e67;
+            margin-top: 2px;
+        }}
+        .chart-legend {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            font-size: 12px;
+            color: #3a4f48;
+        }}
+        .chart-legend span {{
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+        }}
+        .chart-legend i {{
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            border-radius: 3px;
+        }}
+        .bar-chart-area {{
+            position: relative;
+            height: 210px;
+            padding-top: 22px;
+            padding-bottom: 24px;
+            border-bottom: 1px solid #e3dac7;
+            margin-bottom: 18px;
+            overflow-x: auto;
+        }}
+        .sla-line {{
+            position: absolute;
+            left: 0;
+            right: 0;
+            border-top: 2px dashed #b42318;
+            z-index: 2;
+            pointer-events: none;
+        }}
+        .sla-line span {{
+            position: absolute;
+            right: 4px;
+            top: -19px;
+            background: #fde8e8;
+            color: #b42318;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 1px 6px;
+            border-radius: 4px;
+        }}
+        .bars-grid {{
+            display: flex;
+            align-items: flex-end;
+            justify-content: space-between;
+            gap: 8px;
+            height: 100%;
+            min-width: 520px;
+        }}
+        .bar-col {{
+            flex: 1;
+            min-width: 34px;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: flex-end;
+            cursor: default;
+        }}
+        .bar-val {{
+            font-size: 11px;
+            font-weight: 700;
+            margin-bottom: 4px;
+            white-space: nowrap;
+        }}
+        .bar-track {{
+            width: 100%;
+            max-width: 34px;
+            height: 135px;
+            display: flex;
+            align-items: flex-end;
+            justify-content: center;
+        }}
+        .bar-fill {{
+            width: 100%;
+            border-radius: 6px 6px 0 0;
+            transition: opacity 0.15s;
+        }}
+        .bar-col:hover .bar-fill {{
+            opacity: 0.82;
+        }}
+        .bar-lbl {{
+            font-size: 10.5px;
+            font-weight: 600;
+            color: #5b6e67;
+            margin-top: 6px;
+            white-space: nowrap;
+        }}
+        .bucket-section {{
+            padding-top: 4px;
+        }}
+        .bucket-row {{
+            display: grid;
+            grid-template-columns: 145px 1fr 125px;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 8px;
+            font-size: 13px;
+        }}
+        .bucket-name {{
+            font-weight: 600;
+            color: #243630;
+        }}
+        .bucket-track {{
+            height: 14px;
+            background: #f4ecdc;
+            border-radius: 999px;
             overflow: hidden;
         }}
+        .bucket-fill {{
+            height: 100%;
+            border-radius: 999px;
+        }}
+        .bucket-stat {{
+            text-align: right;
+            font-weight: 600;
+            color: #5b6e67;
+            font-size: 12.5px;
+        }}
+        details.orders-drawer {{
+            margin-top: 14px;
+            background: #ffffff;
+            border: 1px solid #e3dac7;
+            border-radius: 10px;
+            padding: 10px 14px;
+        }}
+        details.orders-drawer summary {{
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 600;
+            color: #426358;
+        }}
+        .badge {{
+            display: inline-block;
+            padding: 3px 8px;
+            border-radius: 999px;
+            font-size: 11.5px;
+            font-weight: 600;
+        }}
+        .badge.ok {{ background: #e6f4ee; color: #24473b; }}
+        .badge.late {{ background: #fde8e8; color: #b42318; }}
         button, .btn {{
             display: inline-block;
             padding: 10px 16px;
@@ -958,7 +1140,7 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
         button.full {{ width: 100%; margin-top: 4px; }}
         button.secondary, .btn.secondary {{ background: #426358; color: #ffffff; }}
         button.secondary:hover, .btn.secondary:hover {{ background: #345047; }}
-        button.danger {{ background: #fde8e8; color: #b42318; padding: 7px 12px; font-size: 13px; }}
+        button.danger {{ background: #fde8e8; color: #b42318; padding: 6px 11px; font-size: 12.5px; }}
         button.danger:hover {{ background: #fbd5d5; }}
         .btn.small {{ padding: 7px 12px; font-size: 13px; }}
         .alert {{
@@ -982,7 +1164,7 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
         table {{ width: 100%; border-collapse: collapse; font-size: 14px; background: #ffffff; border-radius: 12px; overflow: hidden; }}
         th, td {{
             text-align: left;
-            padding: 12px 12px;
+            padding: 11px 12px;
             border-bottom: 1px solid #eee7d8;
         }}
         th {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #5b6e67; background: #f4ecdc; }}
@@ -1404,7 +1586,7 @@ def signup_submit(full_name: str = Form(...), email: str = Form(...), password: 
                     "INSERT INTO users (full_name, email, password_hash) VALUES (%s, %s, %s);",
                     (clean_name, clean_email, pw_hash)
                 )
-    except psycopg.errors.UniqueViolation:
+    except psycopg.IntegrityError:
         return RedirectResponse(
             url="/signup?error=Email+already+registered.",
             status_code=303
@@ -1458,6 +1640,28 @@ def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = 
         banner = f'<div class="alert error">{html.escape(error)}</div>'
     elif msg:
         banner = f'<div class="alert success">{html.escape(msg)}</div>'
+
+    order_rows_html = ""
+    for m_id, order_ref, prep_mins, bill_amount in reversed(metrics_rows):
+        is_late = float(prep_mins) > 10.0
+        status_badge = (
+            '<span class="badge late">Delayed (&gt;10m)</span>'
+            if is_late
+            else '<span class="badge ok">On-Time (≤10m)</span>'
+        )
+        order_rows_html += f"""
+        <tr>
+            <td><strong>{html.escape(str(order_ref))}</strong></td>
+            <td>{float(prep_mins):.1f} mins</td>
+            <td>₹{float(bill_amount):,.0f}</td>
+            <td>{status_badge}</td>
+            <td>
+                <form method="post" action="/metrics/delete/{m_id}" style="margin:0;">
+                    <button type="submit" class="danger">Delete</button>
+                </form>
+            </td>
+        </tr>
+        """
 
     if not workers:
         table_html = '<p class="subtitle" style="margin-bottom:0;">No workers found yet. Add your first worker below.</p>'
@@ -1521,31 +1725,31 @@ def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = 
     {banner}
 
     <div class="section-box">
-        <h2>Kitchen SLA &amp; Operations Distribution</h2>
+        <h2>Kitchen SLA &amp; Operations Overview</h2>
         <div class="kpi-grid">
             <div class="kpi-card">
-                <div class="kpi-label">Orders Logged</div>
+                <div class="kpi-label">Total Orders</div>
                 <div class="kpi-value">{sla_stats['count']}</div>
             </div>
             <div class="kpi-card">
-                <div class="kpi-label">Mean Prep</div>
+                <div class="kpi-label">Average Prep</div>
                 <div class="kpi-value">{sla_stats['mean']}</div>
             </div>
             <div class="kpi-card">
-                <div class="kpi-label">Median Prep</div>
+                <div class="kpi-label">Typical (Median)</div>
                 <div class="kpi-value">{sla_stats['median']}</div>
             </div>
             <div class="kpi-card">
-                <div class="kpi-label">Std Dev</div>
-                <div class="kpi-value">{sla_stats['std']}</div>
+                <div class="kpi-label">On-Time Rate</div>
+                <div class="kpi-value good">{sla_stats['on_time_rate']}</div>
             </div>
             <div class="kpi-card">
-                <div class="kpi-label">IQR Outliers</div>
-                <div class="kpi-value warn">{sla_stats['outliers']}</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">&gt;10m SLA</div>
+                <div class="kpi-label">Delayed (&gt;10m)</div>
                 <div class="kpi-value warn">{sla_stats['breaches']}</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Total Billing</div>
+                <div class="kpi-value">{sla_stats['revenue']}</div>
             </div>
         </div>
 
@@ -1572,6 +1776,26 @@ def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = 
                 </div>
             </div>
         </form>
+
+        <details class="orders-drawer">
+            <summary>View or Delete Logged Orders ({len(metrics_rows)})</summary>
+            <div class="table-wrap" style="margin-top:12px;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Order ID</th>
+                            <th>Prep Time</th>
+                            <th>Bill Amount</th>
+                            <th>SLA Status</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {order_rows_html}
+                    </tbody>
+                </table>
+            </div>
+        </details>
     </div>
 
     <div class="section-box">
@@ -1631,6 +1855,16 @@ def create_metric_route(
 
     add_operation_metric(clean_ref, float(prep_mins), float(bill_amount))
     return RedirectResponse(url=f"/dashboard?msg=Logged+order+{quote(clean_ref)}+({prep_mins:.1f}+mins).", status_code=303)
+
+
+@app.post("/metrics/delete/{metric_id}")
+def delete_metric_route(metric_id: int, session_token: Optional[str] = Cookie(default=None)):
+    if not get_current_user(session_token):
+        return RedirectResponse(url="/login?error=Please+log+in+first.", status_code=303)
+
+    if delete_operation_metric(metric_id):
+        return RedirectResponse(url="/dashboard?msg=Deleted+order+metric.", status_code=303)
+    return RedirectResponse(url="/dashboard?error=Order+metric+not+found.", status_code=303)
 
 
 @app.post("/workers/add")
