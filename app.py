@@ -13,6 +13,9 @@ from urllib.parse import quote
 import urllib.request
 from zoneinfo import ZoneInfo
 
+import numpy as np
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import psycopg
 from fastapi import BackgroundTasks, Cookie, FastAPI, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -84,6 +87,38 @@ def setup_all_tables():
             cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';")
             cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS shift TEXT NOT NULL DEFAULT '';")
             cur.execute("ALTER TABLE workers ADD COLUMN IF NOT EXISTS department TEXT NOT NULL DEFAULT '';")
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS operations_metrics (
+                    id SERIAL PRIMARY KEY,
+                    order_ref TEXT NOT NULL,
+                    prep_mins DOUBLE PRECISION NOT NULL,
+                    bill_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cur.execute("SELECT COUNT(*) FROM operations_metrics;")
+            if cur.fetchone()[0] == 0:
+                seed_orders = [
+                    ("ORD-101", 6.2, 420.0),
+                    ("ORD-102", 7.4, 580.0),
+                    ("ORD-103", 8.1, 310.0),
+                    ("ORD-104", 7.8, 640.0),
+                    ("ORD-105", 8.5, 490.0),
+                    ("ORD-106", 9.2, 720.0),
+                    ("ORD-107", 6.8, 350.0),
+                    ("ORD-108", 7.9, 510.0),
+                    ("ORD-109", 8.3, 460.0),
+                    ("ORD-110", 11.4, 890.0),
+                    ("ORD-111", 7.1, 295.0),
+                    ("ORD-112", 8.7, 610.0),
+                    ("ORD-113", 13.8, 1150.0),
+                    ("ORD-114", 7.6, 440.0),
+                ]
+                cur.executemany(
+                    "INSERT INTO operations_metrics (order_ref, prep_mins, bill_amount) VALUES (%s, %s, %s);",
+                    seed_orders
+                )
 
 
 @asynccontextmanager
@@ -197,7 +232,7 @@ def get_current_user(session_token: Optional[str]):
 
 def send_brevo_email(to_email: str, full_name: str, subject: str, html_body: str, log_tag: str):
     if not BREVO_API_KEY:
-        print(f"[{log_tag} skipped] BREVO_API_KEY is not configured.")
+        print(f"[{log_tag} skipped] BREVO_API_KEY is not configured.", flush=True)
         return
 
     payload = {
@@ -220,13 +255,13 @@ def send_brevo_email(to_email: str, full_name: str, subject: str, html_body: str
 
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            print(f"[{log_tag} sent] to={to_email} status={resp.status}")
+            print(f"[{log_tag} sent] to={to_email} status={resp.status}", flush=True)
     except Exception as exc:
-        print(f"[{log_tag} failed] to={to_email} error={exc}")
+        print(f"[{log_tag} failed] to={to_email} error={exc}", flush=True)
 
 
 def send_login_otp_email(user_email: str, full_name: str, otp_code: str):
-    print(f"[Login OTP generated] to={user_email} otp={otp_code}")
+    print(f"[Login OTP generated] to={user_email} otp={otp_code}", flush=True)
     html_body = f"""
     <div style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#426358;padding:24px;">
       <div style="max-width:480px;margin:0 auto;background:#fbf5e8;border-radius:16px;padding:28px;color:#243630;">
@@ -285,7 +320,126 @@ def send_login_confirmation_email(user_email: str, full_name: str, login_time_is
     )
 
 
-# --- 3. Workers CRUD Functions ---
+# --- 3. Operations Analytics & Workers CRUD Functions ---
+
+def get_operations_metrics():
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT order_ref, prep_mins, bill_amount
+                FROM operations_metrics
+                ORDER BY id ASC;
+                """
+            )
+            return cur.fetchall()
+
+
+def add_operation_metric(order_ref: str, prep_mins: float, bill_amount: float):
+    with psycopg.connect(DB_URL) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO operations_metrics (order_ref, prep_mins, bill_amount) VALUES (%s, %s, %s);",
+                (order_ref, prep_mins, bill_amount)
+            )
+
+
+def build_sla_distribution_chart(rows, sla_target: float = 10.0) -> tuple[str, dict]:
+    values = np.array([float(r[1]) for r in rows], dtype=float)
+    refs = [str(r[0]) for r in rows]
+
+    mean_val = float(np.mean(values))
+    median_val = float(np.median(values))
+    std_val = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
+    q1, q3 = np.percentile(values, [25, 75])
+    iqr = float(q3 - q1)
+    outlier_count = int(np.sum((values < q1 - 1.5 * iqr) | (values > q3 + 1.5 * iqr)))
+    sla_breaches = int(np.sum(values > sla_target))
+
+    bw = max(1.06 * (std_val if std_val > 0 else 1.0) * (len(values) ** (-0.2)), 0.25)
+    pad = max(bw * 1.5, 0.8)
+    x_grid = np.linspace(max(0.0, float(values.min()) - pad), float(values.max()) + pad, 200)
+    diffs = (x_grid[:, None] - values[None, :]) / bw
+    y_kde = np.mean(np.exp(-0.5 * (diffs ** 2)), axis=1) / (bw * np.sqrt(2.0 * np.pi))
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        row_heights=[0.74, 0.26],
+    )
+
+    fig.add_trace(
+        go.Histogram(
+            x=values,
+            histnorm="probability density",
+            name="Order Frequency",
+            marker_color="#426358",
+            opacity=0.62,
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x_grid,
+            y=y_kde,
+            mode="lines",
+            name="KDE Density Curve",
+            line=dict(color="#e09f1f", width=3),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Box(
+            x=values,
+            text=refs,
+            name="Spread & Outliers",
+            marker_color="#426358",
+            boxpoints="outliers",
+            hovertemplate="Order: %{text}<br>Prep Time: %{x:.1f} mins<extra></extra>",
+            showlegend=False,
+        ),
+        row=2,
+        col=1,
+    )
+
+    fig.add_vline(
+        x=sla_target,
+        line_dash="dash",
+        line_color="#b42318",
+        annotation_text=f"SLA Limit: {sla_target:.0f}m",
+        annotation_position="top right",
+        row=1,
+        col=1,
+    )
+    fig.add_vline(x=sla_target, line_dash="dash", line_color="#b42318", row=2, col=1)
+
+    fig.update_layout(
+        title=dict(text="Kitchen Order Preparation Time Distribution (Histogram + KDE + Boxplot)", x=0.5, font=dict(size=15, color="#243630")),
+        template="plotly_white",
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff",
+        height=390,
+        margin=dict(l=48, r=24, t=58, b=44),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
+    )
+    fig.update_yaxes(title_text="Density", row=1, col=1)
+    fig.update_yaxes(showticklabels=False, row=2, col=1)
+    fig.update_xaxes(title_text="Preparation Time (minutes)", row=2, col=1)
+
+    stats = {
+        "count": len(values),
+        "mean": f"{mean_val:.2f}m",
+        "median": f"{median_val:.2f}m",
+        "std": f"{std_val:.2f}m",
+        "outliers": outlier_count,
+        "breaches": sla_breaches,
+    }
+    return fig.to_html(full_html=False, include_plotlyjs="cdn"), stats
+
 
 def add_worker(worker_id: str, name: str, role: str, phone: str, shift: str, department: str) -> bool:
     try:
@@ -653,7 +807,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
 
 
 def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
-    max_width = "960px" if wide else "440px"
+    max_width = "1020px" if wide else "440px"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -722,11 +876,46 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
         input:focus {{ border-color: #426358; }}
         .form-grid {{
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
             gap: 12px;
             align-items: end;
         }}
         .form-grid input {{ margin-bottom: 0; }}
+        .kpi-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+            gap: 10px;
+            margin-bottom: 16px;
+        }}
+        .kpi-card {{
+            background: #ffffff;
+            border: 1px solid #e3dac7;
+            border-radius: 10px;
+            padding: 10px 12px;
+        }}
+        .kpi-label {{
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: #5b6e67;
+            margin-bottom: 4px;
+        }}
+        .kpi-value {{
+            font-size: 18px;
+            font-weight: 700;
+            color: #243630;
+        }}
+        .kpi-value.warn {{
+            color: #b42318;
+        }}
+        .chart-frame {{
+            background: #ffffff;
+            border: 1px solid #e3dac7;
+            border-radius: 12px;
+            padding: 8px;
+            margin-bottom: 16px;
+            overflow: hidden;
+        }}
         button, .btn {{
             display: inline-block;
             padding: 10px 16px;
@@ -1227,7 +1416,7 @@ def logout(session_token: Optional[str] = Cookie(default=None)):
     return response
 
 
-# --- 6. Protected Workers Directory Dashboard ---
+# --- 6. Protected Enterprise Dashboard (Operations SLA + Workers CRUD) ---
 
 @app.get("/dashboard", response_class=HTMLResponse)
 def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = "", msg: str = ""):
@@ -1237,6 +1426,8 @@ def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = 
 
     _, full_name, email = user
     workers = get_all_workers()
+    metrics_rows = get_operations_metrics()
+    chart_html, sla_stats = build_sla_distribution_chart(metrics_rows, sla_target=10.0)
 
     banner = ""
     if error:
@@ -1245,7 +1436,7 @@ def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = 
         banner = f'<div class="alert success">{html.escape(msg)}</div>'
 
     if not workers:
-        table_html = '<p class="subtitle" style="margin-bottom:0;">No workers found yet. Add your first worker above.</p>'
+        table_html = '<p class="subtitle" style="margin-bottom:0;">No workers found yet. Add your first worker below.</p>'
     else:
         rows_html = ""
         for worker_id, name, role, phone, shift, department in workers:
@@ -1295,7 +1486,7 @@ def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = 
             <div class="brand-row">
                 <span class="brand-pill">{html.escape(SITE_NAME)}</span>
             </div>
-            <h1>Workers Directory</h1>
+            <h1>Operations &amp; Workforce Console</h1>
             <p class="subtitle">Signed in as <strong>{html.escape(full_name)}</strong> ({html.escape(email)})</p>
         </div>
         <form method="post" action="/logout" style="margin:0;">
@@ -1304,6 +1495,60 @@ def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = 
     </div>
 
     {banner}
+
+    <div class="section-box">
+        <h2>Kitchen SLA &amp; Operations Distribution</h2>
+        <div class="kpi-grid">
+            <div class="kpi-card">
+                <div class="kpi-label">Orders Logged</div>
+                <div class="kpi-value">{sla_stats['count']}</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Mean Prep</div>
+                <div class="kpi-value">{sla_stats['mean']}</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Median Prep</div>
+                <div class="kpi-value">{sla_stats['median']}</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Std Dev</div>
+                <div class="kpi-value">{sla_stats['std']}</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">IQR Outliers</div>
+                <div class="kpi-value warn">{sla_stats['outliers']}</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">&gt;10m SLA</div>
+                <div class="kpi-value warn">{sla_stats['breaches']}</div>
+            </div>
+        </div>
+
+        <div class="chart-frame">
+            {chart_html}
+        </div>
+
+        <form method="post" action="/metrics/add">
+            <div class="form-grid">
+                <div>
+                    <label>Order ID</label>
+                    <input name="order_ref" placeholder="ORD-115" required />
+                </div>
+                <div>
+                    <label>Prep Time (mins)</label>
+                    <input name="prep_mins" type="number" step="0.1" min="0.5" max="120" placeholder="8.4" required />
+                </div>
+                <div>
+                    <label>Bill Amount (₹)</label>
+                    <input name="bill_amount" type="number" step="1" min="0" placeholder="540" required />
+                </div>
+                <div>
+                    <button type="submit" style="width:100%;">Log Order Metric</button>
+                </div>
+            </div>
+        </form>
+    </div>
 
     <div class="section-box">
         <h2>Add a New Worker</h2>
@@ -1343,7 +1588,25 @@ def dashboard(session_token: Optional[str] = Cookie(default=None), error: str = 
     <h2>Saved Workers ({len(workers)})</h2>
     {table_html}
     """
-    return render_dashboard_page("Workers Directory", body, wide=True)
+    return render_dashboard_page("Operations & Workforce Console", body, wide=True)
+
+
+@app.post("/metrics/add")
+def create_metric_route(
+    session_token: Optional[str] = Cookie(default=None),
+    order_ref: str = Form(...),
+    prep_mins: float = Form(...),
+    bill_amount: float = Form(...)
+):
+    if not get_current_user(session_token):
+        return RedirectResponse(url="/login?error=Please+log+in+first.", status_code=303)
+
+    clean_ref = order_ref.strip().upper()
+    if not clean_ref or prep_mins <= 0:
+        return RedirectResponse(url="/dashboard?error=Enter+a+valid+Order+ID+and+prep+time.", status_code=303)
+
+    add_operation_metric(clean_ref, float(prep_mins), float(bill_amount))
+    return RedirectResponse(url=f"/dashboard?msg=Logged+order+{quote(clean_ref)}+({prep_mins:.1f}+mins).", status_code=303)
 
 
 @app.post("/workers/add")

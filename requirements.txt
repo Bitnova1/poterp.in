@@ -1,4 +1,6 @@
 fastapi
-uvicorn[standard]
+uvicorn
 psycopg[binary]
 python-multipart
+plotly
+numpy
