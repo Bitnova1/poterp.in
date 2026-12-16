@@ -392,11 +392,12 @@ def build_sla_distribution_chart(rows, sla_target: float = 10.0) -> tuple[str, d
     on_time_pct = round(((len(values) - breaches) / len(values)) * 100)
     total_rev = sum(bills)
 
-    # Cap visual axis at 24 mins so extreme outliers (e.g. 87m) do not squish normal 6-14m bars
-    visual_cap = max(18.0, min(max(values), 24.0))
+    # Cap visual axis at 20 mins so extreme outliers do not squish normal 6-14m bars
+    visual_cap = 20.0
     sla_bottom_pct = round((sla_target / visual_cap) * 100, 1)
 
-    bars_html = []
+    bar_cols_html = []
+    bar_labels_html = []
     for ref, val, bill in zip(refs, values, bills):
         if val <= sla_target:
             bar_color = "#426358"
@@ -408,19 +409,17 @@ def build_sla_distribution_chart(rows, sla_target: float = 10.0) -> tuple[str, d
             bar_color = "#b42318"
             status_text = "Critical Delay (> 15m)"
 
-        height_pct = min(100.0, max(6.0, round((val / visual_cap) * 100, 1)))
-        val_label = f"{val:.1f}m!" if val > visual_cap else f"{val:.1f}m"
+        height_pct = min(84.0, max(6.0, round((val / visual_cap) * 100, 1)))
+        val_label = f"{val:.1f}m"
         tooltip = f"{ref}: {val:.1f} mins • {status_text} • Bill ₹{bill:,.0f}"
 
-        bars_html.append(f"""
+        bar_cols_html.append(f"""
         <div class="bar-col" title="{html.escape(tooltip)}">
             <span class="bar-val" style="color:{bar_color};">{html.escape(val_label)}</span>
-            <div class="bar-track">
-                <div class="bar-fill" style="height:{height_pct}%;background:{bar_color};"></div>
-            </div>
-            <span class="bar-lbl">{html.escape(ref)}</span>
+            <div class="bar-fill" style="height:{height_pct}%;background:{bar_color};"></div>
         </div>
         """)
+        bar_labels_html.append(f'<div class="bar-lbl">{html.escape(ref)}</div>')
 
     total_orders = len(values)
     buckets = [
@@ -436,12 +435,14 @@ def build_sla_distribution_chart(rows, sla_target: float = 10.0) -> tuple[str, d
         bar_w = max(b_pct, 2) if b_count > 0 else 0
         unit_word = "order" if b_count == 1 else "orders"
         bucket_rows_html.append(f"""
-        <div class="bucket-row">
-            <div class="bucket-name">{html.escape(b_label)}</div>
+        <div class="bucket-item">
+            <div class="bucket-top">
+                <span class="bucket-name">{html.escape(b_label)}</span>
+                <span class="bucket-stat">{b_count} {unit_word} ({b_pct}%)</span>
+            </div>
             <div class="bucket-track">
                 <div class="bucket-fill" style="width:{bar_w}%;background:{b_color};"></div>
             </div>
-            <div class="bucket-stat">{b_count} {unit_word} ({b_pct}%)</div>
         </div>
         """)
 
@@ -450,7 +451,7 @@ def build_sla_distribution_chart(rows, sla_target: float = 10.0) -> tuple[str, d
         <div class="chart-header-row">
             <div>
                 <div class="chart-title">Order-by-Order Preparation Time (Minutes)</div>
-                <div class="chart-sub">Hover any bar for order details • Dashed line marks the {sla_target:.0f}-minute SLA target</div>
+                <div class="chart-sub">Swipe sideways to view all orders • Dashed line marks the {sla_target:.0f}m SLA target</div>
             </div>
             <div class="chart-legend">
                 <span><i style="background:#426358;"></i>On-Time (≤10m)</span>
@@ -459,17 +460,22 @@ def build_sla_distribution_chart(rows, sla_target: float = 10.0) -> tuple[str, d
             </div>
         </div>
 
-        <div class="bar-chart-area">
-            <div class="sla-line" style="bottom:{sla_bottom_pct}%;">
-                <span>SLA Target: {sla_target:.0f}m</span>
-            </div>
-            <div class="bars-grid">
-                {''.join(bars_html)}
+        <div class="bar-scroll-box">
+            <div class="bar-scroll-inner">
+                <div class="bars-plot">
+                    <div class="sla-line" style="bottom:{sla_bottom_pct}%;">
+                        <span>SLA: {sla_target:.0f}m</span>
+                    </div>
+                    {''.join(bar_cols_html)}
+                </div>
+                <div class="bars-labels">
+                    {''.join(bar_labels_html)}
+                </div>
             </div>
         </div>
 
         <div class="bucket-section">
-            <div class="chart-title" style="margin-bottom:10px;">Orders Grouped by Speed Category</div>
+            <div class="chart-title" style="margin-bottom:12px;">Orders Grouped by Speed Category</div>
             {''.join(bucket_rows_html)}
         </div>
     </div>
@@ -568,14 +574,14 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             display: flex;
             align-items: center;
             justify-content: center;
-            padding: 24px;
+            padding: 16px;
             overflow-x: hidden;
             position: relative;
         }}
         .scene {{
             position: relative;
             width: min(820px, 100%);
-            min-height: 560px;
+            min-height: 540px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -605,7 +611,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             position: relative;
             z-index: 2;
             width: 100%;
-            min-height: 560px;
+            min-height: 540px;
             background: rgba(251, 245, 232, 0.86);
             backdrop-filter: blur(22px);
             -webkit-backdrop-filter: blur(22px);
@@ -614,7 +620,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            padding: 36px 20px;
+            padding: 32px 16px;
             box-shadow: 0 24px 50px rgba(24, 38, 33, 0.18);
         }}
         .brand-header {{
@@ -634,7 +640,7 @@ def render_auth_page(page_title: str, inner_html: str) -> str:
             background: #426358;
             width: 100%;
             max-width: 340px;
-            padding: 28px 26px 24px;
+            padding: 26px 22px 22px;
             border-radius: 14px;
             color: #ffffff;
             box-shadow: 0 12px 28px rgba(31, 49, 43, 0.16);
@@ -869,13 +875,13 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             display: flex;
             align-items: flex-start;
             justify-content: center;
-            padding: 40px 20px;
+            padding: 32px 18px;
         }}
         .card {{
             background: #fbf5e8;
             width: 100%;
             max-width: {max_width};
-            padding: 32px;
+            padding: 28px;
             border-radius: 22px;
             box-shadow: 0 18px 40px rgba(20, 34, 29, 0.22);
         }}
@@ -883,9 +889,10 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             display: flex;
             justify-content: space-between;
             align-items: center;
-            gap: 16px;
-            margin-bottom: 24px;
-            padding-bottom: 18px;
+            flex-wrap: wrap;
+            gap: 12px;
+            margin-bottom: 22px;
+            padding-bottom: 16px;
             border-bottom: 1px solid #e3dac7;
         }}
         .brand-row {{
@@ -903,9 +910,9 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             padding: 4px 9px;
             border-radius: 6px;
         }}
-        h1 {{ font-size: 24px; font-weight: 600; color: #243630; margin-bottom: 4px; }}
+        h1 {{ font-size: 22px; font-weight: 600; color: #243630; margin-bottom: 4px; }}
         h2 {{ font-size: 16px; font-weight: 600; color: #243630; margin-bottom: 14px; }}
-        .subtitle {{ font-size: 14px; color: #5b6e67; margin-bottom: 22px; }}
+        .subtitle {{ font-size: 13.5px; color: #5b6e67; margin-bottom: 20px; word-break: break-word; }}
         .topbar .subtitle {{ margin-bottom: 0; }}
         label {{ display: block; font-size: 12px; font-weight: 600; margin-bottom: 6px; color: #3a4f48; }}
         input {{
@@ -928,7 +935,7 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
         .form-grid input {{ margin-bottom: 0; }}
         .kpi-grid {{
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
             gap: 10px;
             margin-bottom: 16px;
         }}
@@ -937,16 +944,17 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             border: 1px solid #e3dac7;
             border-radius: 10px;
             padding: 10px 12px;
+            min-width: 0;
         }}
         .kpi-label {{
-            font-size: 11px;
+            font-size: 10.5px;
             text-transform: uppercase;
             letter-spacing: 0.04em;
             color: #5b6e67;
             margin-bottom: 4px;
         }}
         .kpi-value {{
-            font-size: 18px;
+            font-size: 17px;
             font-weight: 700;
             color: #243630;
         }}
@@ -956,16 +964,17 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             background: #ffffff;
             border: 1px solid #e3dac7;
             border-radius: 12px;
-            padding: 18px;
+            padding: 16px;
             margin-bottom: 16px;
+            overflow: hidden;
         }}
         .chart-header-row {{
             display: flex;
             flex-wrap: wrap;
             justify-content: space-between;
             align-items: flex-start;
-            gap: 10px;
-            margin-bottom: 14px;
+            gap: 8px;
+            margin-bottom: 12px;
         }}
         .chart-title {{
             font-size: 14.5px;
@@ -980,8 +989,8 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
         .chart-legend {{
             display: flex;
             flex-wrap: wrap;
-            gap: 12px;
-            font-size: 12px;
+            gap: 10px;
+            font-size: 11.5px;
             color: #3a4f48;
         }}
         .chart-legend span {{
@@ -995,14 +1004,26 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             height: 10px;
             border-radius: 3px;
         }}
-        .bar-chart-area {{
-            position: relative;
-            height: 210px;
-            padding-top: 22px;
-            padding-bottom: 24px;
-            border-bottom: 1px solid #e3dac7;
-            margin-bottom: 18px;
+        .bar-scroll-box {{
             overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+            padding-bottom: 6px;
+            margin-bottom: 16px;
+        }}
+        .bar-scroll-inner {{
+            display: inline-flex;
+            flex-direction: column;
+            min-width: 100%;
+        }}
+        .bars-plot {{
+            position: relative;
+            height: 165px;
+            display: flex;
+            align-items: flex-end;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 0 6px;
+            border-bottom: 1px solid #e3dac7;
         }}
         .sla-line {{
             position: absolute;
@@ -1014,32 +1035,23 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
         }}
         .sla-line span {{
             position: absolute;
-            right: 4px;
+            left: 4px;
             top: -19px;
             background: #fde8e8;
             color: #b42318;
-            font-size: 11px;
+            font-size: 10.5px;
             font-weight: 700;
             padding: 1px 6px;
             border-radius: 4px;
         }}
-        .bars-grid {{
-            display: flex;
-            align-items: flex-end;
-            justify-content: space-between;
-            gap: 8px;
-            height: 100%;
-            min-width: 520px;
-        }}
         .bar-col {{
-            flex: 1;
-            min-width: 34px;
+            flex: 1 0 56px;
+            min-width: 56px;
             height: 100%;
             display: flex;
             flex-direction: column;
             align-items: center;
             justify-content: flex-end;
-            cursor: default;
         }}
         .bar-val {{
             font-size: 11px;
@@ -1047,46 +1059,59 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             margin-bottom: 4px;
             white-space: nowrap;
         }}
-        .bar-track {{
-            width: 100%;
-            max-width: 34px;
-            height: 135px;
-            display: flex;
-            align-items: flex-end;
-            justify-content: center;
-        }}
         .bar-fill {{
-            width: 100%;
+            width: 34px;
             border-radius: 6px 6px 0 0;
             transition: opacity 0.15s;
         }}
         .bar-col:hover .bar-fill {{
             opacity: 0.82;
         }}
+        .bars-labels {{
+            display: flex;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 6px 6px 0;
+        }}
         .bar-lbl {{
+            flex: 1 0 56px;
+            min-width: 56px;
+            text-align: center;
             font-size: 10.5px;
             font-weight: 600;
             color: #5b6e67;
-            margin-top: 6px;
             white-space: nowrap;
         }}
         .bucket-section {{
-            padding-top: 4px;
+            padding-top: 2px;
         }}
-        .bucket-row {{
-            display: grid;
-            grid-template-columns: 145px 1fr 125px;
-            align-items: center;
-            gap: 12px;
-            margin-bottom: 8px;
+        .bucket-item {{
+            margin-bottom: 11px;
+        }}
+        .bucket-item:last-child {{
+            margin-bottom: 0;
+        }}
+        .bucket-top {{
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: 8px;
+            margin-bottom: 5px;
             font-size: 13px;
         }}
         .bucket-name {{
             font-weight: 600;
             color: #243630;
         }}
+        .bucket-stat {{
+            font-weight: 600;
+            color: #5b6e67;
+            font-size: 12px;
+            white-space: nowrap;
+        }}
         .bucket-track {{
-            height: 14px;
+            width: 100%;
+            height: 11px;
             background: #f4ecdc;
             border-radius: 999px;
             overflow: hidden;
@@ -1094,12 +1119,6 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
         .bucket-fill {{
             height: 100%;
             border-radius: 999px;
-        }}
-        .bucket-stat {{
-            text-align: right;
-            font-weight: 600;
-            color: #5b6e67;
-            font-size: 12.5px;
         }}
         details.orders-drawer {{
             margin-top: 14px;
@@ -1120,6 +1139,7 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             border-radius: 999px;
             font-size: 11.5px;
             font-weight: 600;
+            white-space: nowrap;
         }}
         .badge.ok {{ background: #e6f4ee; color: #24473b; }}
         .badge.late {{ background: #fde8e8; color: #b42318; }}
@@ -1157,18 +1177,30 @@ def render_dashboard_page(page_title: str, body: str, wide: bool = True) -> str:
             background: #f4ecdc;
             border: 1px solid #e3dac7;
             border-radius: 14px;
-            padding: 20px;
-            margin-bottom: 24px;
+            padding: 18px;
+            margin-bottom: 22px;
         }}
-        .table-wrap {{ overflow-x: auto; }}
-        table {{ width: 100%; border-collapse: collapse; font-size: 14px; background: #ffffff; border-radius: 12px; overflow: hidden; }}
+        .table-wrap {{ overflow-x: auto; -webkit-overflow-scrolling: touch; }}
+        table {{ width: 100%; border-collapse: collapse; font-size: 13.5px; background: #ffffff; border-radius: 12px; overflow: hidden; }}
         th, td {{
             text-align: left;
-            padding: 11px 12px;
+            padding: 10px 11px;
             border-bottom: 1px solid #eee7d8;
+            white-space: nowrap;
         }}
         th {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #5b6e67; background: #f4ecdc; }}
         .actions {{ display: flex; gap: 8px; align-items: center; }}
+
+        @media (max-width: 640px) {{
+            body {{ padding: 14px 10px 76px; }}
+            .card {{ padding: 18px 14px; border-radius: 16px; }}
+            h1 {{ font-size: 19px; }}
+            .section-box {{ padding: 14px 12px; border-radius: 12px; }}
+            .chart-frame {{ padding: 12px 10px; }}
+            .kpi-grid {{ grid-template-columns: repeat(2, 1fr); gap: 8px; }}
+            .kpi-value {{ font-size: 16px; }}
+            .bucket-top {{ font-size: 12.5px; }}
+        }}
     </style>
 </head>
 <body>
